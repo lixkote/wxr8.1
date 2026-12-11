@@ -1064,7 +1064,7 @@ static int stage_from_zip(Pkg *p, const WCHAR *dir, WCHAR *why)
             break;
         }
         if (wcslen(dir) + 1 + wcslen(nm) >= MAX_PATH) {
-            _snwprintf(why, 256, L"path too long for Windows 7 (%u characters): %ls\\%ls",
+            _snwprintf(why, 256, L"path too long (%u characters, limit 260): %ls\\%ls",
                        (unsigned)(wcslen(dir) + 1 + wcslen(nm)), dir, nm);
             ok = 0;
             break;
@@ -1159,7 +1159,7 @@ static int copy_dir_verified(const WCHAR *src, const WCHAR *dst, const WCHAR *re
                 continue;
             }
             if (wcslen(d) >= MAX_PATH - 1) {
-                _snwprintf(why, 256, L"path too long for Windows 7: %ls", d);
+                _snwprintf(why, 256, L"path too long (limit 260): %ls", d);
                 ok = 0;
                 break;
             }

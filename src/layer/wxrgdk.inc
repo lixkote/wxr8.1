@@ -343,6 +343,24 @@ __declspec(dllexport) HRESULT WINAPI CoCreateInstance(REFCLSID clsid, IUnknown *
             }
         }
     }
+    /* Sync root manager {F324E4F9}: Windows 8.1's shell32 has an older class of that CLSID (the 8.1 OneDrive
+       placeholders) without Win10's interface, so it answered E_NOINTERFACE. Win10's windows.storage asks it whether
+       a folder is a cloud sync root each time the Store opens its publisher cache folder; "not registered" is the
+       answer it gets on Windows editions without cloud files, and it carries on. */
+    {
+        static const GUID srm = {0xF324E4F9, 0x8496, 0x40B2, {0xA1, 0xFF, 0x96, 0x17, 0xC1, 0xC9, 0xAF, 0xFE}};
+        if (IsEqualGUID(clsid, &srm)) {
+            static volatile LONG n;
+            if (InterlockedIncrement(&n) <= 3) {
+                slog("[com] CoCreateInstance(sync root manager, iid=%s) from %p -> not registered (8.1's is older)", b,
+                     __builtin_return_address(0));
+            }
+            if (ppv) {
+                *ppv = NULL;
+            }
+            return REGDB_E_CLASSNOTREG;
+        }
+    }
     /* Media Engine: Win10 codecs first */
     {
         static const GUID me = {0xB44392DA, 0x499B, 0x446B, {0xA4, 0xCB, 0x00, 0x5F, 0xEA, 0xD0, 0xE6, 0xD5}};
@@ -397,7 +415,17 @@ __declspec(dllexport) HRESULT WINAPI CoCreateInstance(REFCLSID clsid, IUnknown *
             }
         }
     }
-    slog("[com] CoCreateInstance(%s, ctx=%lx, iid=%s) -> 0x%08lX", a, ctx, b, (unsigned long)hr);
+    {
+        /* where Windows registers the class (a failure from a native 8.1 class that predates the Win10 interface) */
+        WCHAR kp[96], srv[MAX_PATH] = L"";
+        DWORD cb = sizeof srv - 2;
+        WCHAR wa[48];
+        MultiByteToWideChar(CP_ACP, 0, a, -1, wa, 48);
+        _snwprintf(kp, 96, L"CLSID\\%ls\\InprocServer32", wa);
+        RegGetValueW(HKEY_CLASSES_ROOT, kp, NULL, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, srv, &cb);
+        slog("[com] CoCreateInstance(%s, ctx=%lx, iid=%s) -> 0x%08lX (server '%ls')", a, ctx, b, (unsigned long)hr,
+             srv);
+    }
 
     return hr;
 }
@@ -455,6 +483,12 @@ __declspec(dllexport) HRESULT WINAPI CoGetClassObject(REFCLSID clsid, DWORD ctx,
     if (IsEqualGUID(clsid, &CLSID_WxrMFPropertyHandler) && ppv) {
         slog("[com] CoGetClassObject(WxrMFPropertyHandler)");
         return phcf_qi((void *)&g_phcf, iid, ppv);
+    }
+    /* a class the image serves (on Windows 8+: every listed one, see com_preferred): its Win10 DLL first */
+    if ((ctx & CLSCTX_INPROC_SERVER) && com_preferred(clsid) && SUCCEEDED(hr = com_inproc(clsid, NULL, iid, ppv, 1))) {
+        guid_str(clsid, a);
+        slog("[com] CoGetClassObject(%s) -> Win10 class", a);
+        return hr;
     }
     hr = f(clsid, ctx, srv, iid, ppv);
     guid_str(clsid, a);

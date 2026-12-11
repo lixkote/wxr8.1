@@ -1,5 +1,5 @@
 /* wxrsys.c - user-mode implementations of Windows 8/10 system functions that Microsoft's real WinRT/XAML DLLs import
-   and Windows 7 (+VxKex) lacks, and the loader layer that runs those DLLs (wxrldr.inc). x64 only. Nothing silently
+   and Windows 8.1 (+Second System) lacks - written for Windows 7 + VxKex, where most of it was missing - and the loader layer that runs those DLLs (wxrldr.inc). x64 only. Nothing silently
    pretends to work: real implementations are marked [impl], the rest are [stub] and log every call to wxrsys.log. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -41,7 +41,7 @@ static char g_logpath[MAX_PATH];
 static void slog(const char *fmt, ...)
 {
     static LONG n;
-    char b[512];
+    char b[2600];
     va_list ap;
     FILE *f;
     char path[MAX_PATH];
@@ -200,6 +200,27 @@ static void *wxr_tls_block(volatile LONG *idx, SIZE_T size)
         return p ? p : &dead;                                        \
     }
 static void obj_type_name(HANDLE h, char *out, size_t n);
+/* The host's COM/WinRT function: Windows 8.1's own combase.dll first, then VxKex's kxcom.dll (the Windows 7 build).
+   Never wxrsys itself (it exports some of the same names). */
+static FARPROC wxr_com_host(const char *name)
+{
+    static const char *const mods[] = {"combase.dll", "kxcom.dll"};
+    HMODULE self = NULL;
+    int i;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCSTR)wxr_com_host, &self);
+    for (i = 0; i < 2; i++) {
+        HMODULE m = GetModuleHandleA(mods[i]);
+        FARPROC f;
+        if (!m && i == 0) {
+            m = LoadLibraryA(mods[i]);
+        }
+        if (m && m != self && (f = GetProcAddress(m, name)) != NULL) {
+            return f;
+        }
+    }
+    return NULL;
+}
 #include "wxrntdll.inc"
 #include "wxrdevquery.inc"
 #include "wxrapisets.inc"
@@ -285,7 +306,27 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD r, LPVOID x)
         }
         wxr_start(h);
     }
+    if (r == DLL_PROCESS_DETACH && x) {
+        /* the process is ending through ExitProcess (x != NULL); an outside TerminateProcess never gets here */
+        slog("[exit] process exiting (thread %lu)", GetCurrentThreadId());
+    }
     return TRUE;
+}
+/* ExitProcess / TerminateProcess (forced): who ends the app, written to wxrcrash.log too (an app that closes its
+   window by itself on the first seconds leaves no fail-fast record) */
+__declspec(dllexport) void WINAPI WxrExitProcess(UINT code)
+{
+    slog("[exit] ExitProcess(%u)", code);
+    crash_note("ExitProcess", (HRESULT)code, 1);
+    ExitProcess(code);
+}
+__declspec(dllexport) BOOL WINAPI WxrTerminateProcess(HANDLE p, UINT code)
+{
+    if (p == GetCurrentProcess() || GetProcessId(p) == GetCurrentProcessId()) {
+        slog("[exit] TerminateProcess(self, 0x%x)", code);
+        crash_note("TerminateProcess(self)", (HRESULT)code, 1);
+    }
+    return TerminateProcess(p, code);
 }
 
 #include "wxrpump.inc"

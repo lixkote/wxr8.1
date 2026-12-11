@@ -1,18 +1,27 @@
-# WXR
+# WXR for Windows 8.1 (Second System edition)
 
-Windows eXtended Runtime is a project that attempts to run UWP, Windows App SDK (WinUI 3) and GDK programs on Windows 7 SP1 x64. It uses Microsoft's own Windows 10 files, extracted from the official ISO into an environment folder (default `C:\WXR`), together with a loader layer that fills in what Windows 7 is missing.
+Windows eXtended Runtime is a project that attempts to run UWP, Windows App SDK (WinUI 3) and GDK programs on older Windows. This is a port of [timedevice/wxr](https://github.com/timedevice/wxr) (Windows 7 SP1 + VxKex) to **Windows 8.1 x64**, with **Second System** (Legacy Software Corporation) taking VxKex's place. It uses Microsoft's own Windows 10 files, extracted from the official ISO into an environment folder (default `C:\WXR`), together with a loader layer that fills in what Windows 8.1 is missing.
+
+What changed from the Windows 7 version is listed in [PORTING-8.1.md](PORTING-8.1.md). This port is untested on real hardware so far: expect more breakage than the Windows 7 compatibility list below.
 
 ## Requirements and installation
 
 To run WXR you need:
-- Windows 7 Service Pack 1 (64-bit)
-- Platform Update for Windows 7 (KB2670838)
-- VxKex (https://github.com/i486/VxKex), tested with 1.2.1.2229
+- Windows 8.1 (64-bit), with the April 2014 update (build 9600)
+- Second System for Windows 8.1 (package `SecondSystem335_Win81_20261031` or newer), installed for the user who installs WXR: run `InstallSecondSystem.cmd`, then log off and on
 - A Windows 10 22H2 64-bit ISO. You can get one at https://www.microsoft.com/en-gb/software-download/windows10: the page downloads the Media Creation Tool, which can create the ISO. Build 19045.3803 is the tested one; setup accepts any 22H2 build (the ISO reports it as build 19041 or 19045).
 
 Download the latest package from Releases and run `WxrInstaller.exe` (the GUI). It uses `wxrsetup.exe`, the command-line setup program, which is included too. Setup checks your computer first and tells you what is missing.
 
-Administrator permissions are required and only used to add the required registry entries, enable VxKex for WXR's broker and add WXR to Programs and Features.
+Administrator permissions are required and only used to add the required registry entries and add WXR to Programs and Features. Setup also writes the Second System profile `WXR` (per user, `HKCU\Software\LSC\SecondSystem\WXR_*`) and records it for WXR's broker.
+
+### How Second System is used
+
+WXR's broker (`<root>\Layer\wxrsvc.exe`) runs under Second System with the profile `WXR`, and the apps it starts inherit it. The profile reports Windows 10 22H2 (10.0.19045) and loads only Second System's core wrappers (ntdll, kernel32, advapi32, bcrypt, crypt32, TLS, WinHTTP, Winsock, ...). Second System's DirectWrite, DXGI/D3D11, user32, shell32, combase/WinRT, CoreMessaging and similar substitutes are left out on purpose: WXR loads the Windows 10 image's own copies of those or shims them itself.
+
+- When the broker is started from a process that does not run under Second System, it starts itself again through `SecondSystem.exe WXR ...` (same for `wxrrun`).
+- Each app's exe gets the `WXR` profile the first time it starts, unless you chose another profile for it. You can change it with **Second System Config** (right-click the exe) or `ssutil.exe`; **Passive** runs that app without Second System. To try Second System's full set of substitutes, pick `DefaultConfig`.
+- `WXR_NO_SS=1` lets the debug launcher start apps without Second System.
 
 **Why an ISO?** WXR does not contain or distribute any Microsoft files. Setup copies the Windows 10 files it needs (about 450 MB) from your own ISO. The ISO is only read, and you can delete it afterwards. No product key or activation is needed.
 
@@ -63,7 +72,7 @@ Everything the GUI does can also be done from a command prompt. The tools are in
 | `wxrpkg remove <PackageFullName> [--preserve-data]` | Uninstalls a package; its app data is deleted unless `--preserve-data` is given. |
 | `wxrpkg gdk [--remove] [--force-update]` | Sets up (or removes) the GDK game runtime; normally done by setup. |
 
-PowerShell users get `Add-AppxPackage`, `Get-AppxPackage` and `Remove-AppxPackage`, which work on WXR's packages. Setup makes them available in every new PowerShell window.
+PowerShell users get `Add-AppxPackage`, `Get-AppxPackage` and `Remove-AppxPackage` for WXR's packages in **WXR > Tools > WXR PowerShell** (`<root>\Layer\wxr-powershell.cmd`). Unlike the Windows 7 version, setup does not put them in every PowerShell window: Windows 8.1 has its own Appx module, for its own Store apps, and WXR's would hide it.
 
 **Starting apps: `wxr`**
 
@@ -131,6 +140,8 @@ Only needed to work on WXR itself. Contributors fetch the dependencies themselve
 
 ### Build and deploy
 
+On Linux (how this port's binaries were built): `./build.sh` (same targets; `./build.sh installer package` needs Mono's `xbuild`). It uses the distribution's MinGW-w64 (GCC 13, msvcrt), `deps/winmd/winmd_system/Windows.winmd` for the rtstub generator and `deps/toolchain/wimlib/bin/libwim-15.dll` (wimlib 1.14.4 built from source).
+
 ```
 .\build.ps1                         # everything; or e.g. .\build.ps1 layer dcomp
 .\build.ps1 installer package       # the setup wizard and the release package (out\package)
@@ -150,7 +161,7 @@ This project is not affiliated with Microsoft. It does not contain or distribute
 - [miniz](https://github.com/richgel999/miniz) (MIT): zip reading in `wxrpkg`.
 - [StoreLib](https://github.com/StoreDev/StoreLib) (MPL-2.0): the Windows Update request file used by `wxrpkg store`, kept unmodified.
 - [wimlib](https://wimlib.net) (LGPLv3): `libwim-15.dll`, used by setup to read the Windows image. Shipped unmodified; source at wimlib.net.
-- [VxKex](https://github.com/vxiiduu/VxKex): WXR runs on top of it (installed separately).
+- Second System (Legacy Software Corporation): WXR runs on top of it (installed separately, not distributed with WXR). The Windows 7 version used [VxKex](https://github.com/vxiiduu/VxKex).
 - wine-uwp: used as a reference for handling a few parts of this project.
 
 The licences of shipped third-party code are included in the package's `licenses` folders.

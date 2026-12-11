@@ -3,7 +3,7 @@
 #   Layer\wxrstub.dll     generated WinRT stand-in classes
 #   Layer\override\dcomp.dll our DirectComposition; WXR modules importing dcomp.dll bind to it
 #   Layer\ordmap\*.txt       ordinal -> name maps for ordinal imports
-#   Layer\wxr.exe, Layer\wxrsvc.exe  launcher and broker (enable VxKex once for Layer\wxrsvc.exe; apps inherit it)
+#   Layer\wxr.exe, Layer\wxrsvc.exe  launcher and broker (run under Second System, profile WXR; apps inherit it)
 # wxrsetup install-layer replaces Layer\ as a whole; run this again after it.
 # Refuses while anything from the root runs (apps and the broker hold the DLLs); an idle broker is stopped first.
 param([string]$Root = 'C:\WXR', [string[]]$Only = @('sys','dcomp','rtstub','launcher','ordmap'))

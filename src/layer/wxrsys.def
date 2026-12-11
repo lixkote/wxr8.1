@@ -43,6 +43,8 @@ WxrUnimpl
     GetStringValueForManifestField = WxrGetStringValueForManifestField
     GetDoubleClickTime = WxrGetDoubleClickTime
 FindResourceExW = WxrFindResourceExW
+ExitProcess = WxrExitProcess
+TerminateProcess = WxrTerminateProcess
 FindResourceW = WxrFindResourceW
 LoadResource = WxrLoadResource
 SizeofResource = WxrSizeofResource

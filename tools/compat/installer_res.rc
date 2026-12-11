@@ -1,0 +1,29 @@
+// installer_res.rc - build.sh only: Mono's compiler does not embed <ApplicationManifest>, so the installer's Win32
+// resources (manifest + version) are compiled with windres and passed as Win32Resource.
+#include <winver.h>
+1 24 "../../src/installer/WxrInstaller/app.manifest"
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "000004b0"
+    BEGIN
+      VALUE "FileDescription", "WxrInstaller"
+      VALUE "FileVersion", "1.0.0.0"
+      VALUE "InternalName", "WxrInstaller.exe"
+      VALUE "LegalCopyright", "Copyright (C) 2026"
+      VALUE "OriginalFilename", "WxrInstaller.exe"
+      VALUE "ProductName", "WXR for Windows 8.1"
+      VALUE "ProductVersion", "1.0.0.0"
+      VALUE "Assembly Version", "1.0.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0, 1200
+  END
+END

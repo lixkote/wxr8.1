@@ -3,7 +3,7 @@
    client of the same user) sends "activate\t<AUMID>\t<arguments>" over the pipe \\.\pipe\wxr.broker.<session>; the
    broker looks the AUMID up in the root's registered packages and starts the app (wxrlaunch.inc). Reply: "ok <pid>"
    or "error <message>". Only packages registered in the root can be started; remote clients are refused; the pipe
-   keeps the default DACL (this user, SYSTEM, administrators). Apps started here inherit VxKex from the broker. */
+   keeps the default DACL (this user, SYSTEM, administrators). Apps started here inherit Second System from the broker. */
 #include <stddef.h>
 #define WXR_OUT(...) L(__VA_ARGS__)
 #include "../launcher/wxrlaunch.inc"

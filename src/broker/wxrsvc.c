@@ -1,4 +1,4 @@
-/* wxrsvc.exe - hosts the CoreMessagingRegistrar service (ServiceMain of the image's CoreMessaging.dll) in an ordinary process on Windows 7.
+/* wxrsvc.exe - hosts the CoreMessagingRegistrar service (ServiceMain of the image's CoreMessaging.dll) in an ordinary process on Windows 8.1 (under Second System).
    usage: wxrsvc.exe <systemdir>      leave it running; stop with Ctrl+C or by creating the event "Local\wxrsvc.stop" (wxrsvc.exe <systemdir> stop). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -216,6 +216,22 @@ static LONG CALLBACK svc_veh(PEXCEPTION_POINTERS e)
 #include "wxrbroker.inc" /* WXR: activation by AUMID */
 int main(int argc, char **argv)
 {
+    /* Second System: the broker must run under it (the apps it starts inherit it). Started without it (from a shell that
+       does not run under Second System), it starts itself again through SecondSystem.exe and this copy exits. */
+    ss_args_fallback(&argc, &argv);
+    {
+        int k, stopreq = 0;
+        for (k = 1; k < argc; k++) {
+            stopreq |= !strcmp(argv[k], "stop");
+        }
+        if (argc >= 2 && !strcmp(argv[1], "--wxr") && !stopreq) {
+            int r = ss_relaunch_self(0, 1);
+            if (r >= 0) {
+                return r;
+            }
+        }
+        ss_child_cleanup();
+    }
     AddVectoredExceptionHandler(1, svc_veh);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     char sysd[MAX_PATH], p[MAX_PATH];

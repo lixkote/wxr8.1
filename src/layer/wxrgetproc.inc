@@ -132,12 +132,18 @@ FARPROC WINAPI WxrGetProcAddress(HMODULE m, LPCSTR name)
         char mp[MAX_PATH] = "?", nm[200];
         const char *bn = NULL, *sl;
         int have = 0, k;
-        /* VxKex hands out its own DLLs for GetModuleHandle("user32.dll") etc.: use the name they stand in for */
-        static const char *const kx[][2] = {{"kxuser.dll", "user32.dll"},
-                                            {"kxbase.dll", "kernelbase.dll"},
-                                            {"kxnt.dll", "ntdll.dll"},
-                                            {"kxcom.dll", "combase.dll"},
-                                            {0, 0}};
+        /* Second System (like VxKex on Windows 7) hands out its own wrapper DLLs for GetModuleHandle("kernel32.dll")
+           etc.: use the name they stand in for (the ordmap files are named after the real DLLs) */
+        static const char *const kx[][2] = {{"pwrs_k32.dll", "kernel32.dll"}, {"pwrb_k32.dll", "kernel32.dll"},
+                                            {"ntdlx.dll", "ntdll.dll"},       {"p_ntb.dll", "ntdll.dll"},
+                                            {"p_uses.dll", "user32.dll"},     {"p_useb.dll", "user32.dll"},
+                                            {"p_advs32.dll", "advapi32.dll"}, {"p_advb32.dll", "advapi32.dll"},
+                                            {"p_ols.dll", "combase.dll"},     {"p_olb.dll", "combase.dll"},
+                                            {"pwp_shs.dll", "shell32.dll"},   {"pws232.dll", "ws2_32.dll"},
+                                            {"p_gds.dll", "gdi32.dll"},       {"p_thems.dll", "uxtheme.dll"},
+                                            {"p_dwms.dll", "dwmapi.dll"},     {"kxuser.dll", "user32.dll"},
+                                            {"kxbase.dll", "kernelbase.dll"}, {"kxnt.dll", "ntdll.dll"},
+                                            {"kxcom.dll", "combase.dll"},     {0, 0}};
         if (GetModuleFileNameA(m, mp, MAX_PATH) && (sl = strrchr(mp, '\\')) != NULL) {
             bn = sl + 1;
             for (k = 0; kx[k][0]; k++) {

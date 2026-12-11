@@ -598,10 +598,25 @@ __declspec(dllexport) BOOL WINAPI WxrDManipUnregisterWindow(HWND hwnd, DWORD how
 }
 /* RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, ULONG *family, ULONG *form): DEVICEFAMILYINFOENUM_DESKTOP = 3; XAML
    takes its "phone/PAL" paths for other families */
+/* The version is what apps report to their servers (AnalyticsInfo.VersionInfo.DeviceFamilyVersion; the Store sends it
+   as deviceFamilyVersion / MS-PreciseDeviceFamilyVersion). 10.0.19041.0 - Windows 10 2004 RTM, no update ever
+   installed - made the Store's servers ("Judge") refuse every page and product with "product not found". Reported
+   now: 10.0.19045.6456, Windows 10 22H2 with the October 2025 update (the image's own components are 19041-based,
+   which 22H2 shares). WXR_DEVICE_VERSION=a.b.c.d overrides it. */
 __declspec(dllexport) void WINAPI RtlGetDeviceFamilyInfoEnum(unsigned long long *ver, DWORD *family, DWORD *form)
 {
     if (ver) {
-        *ver = 0x000A00004A610000ull;
+        static unsigned long long v;
+        if (!v) {
+            char e[40];
+            unsigned a, b, c, d;
+            v = 0x000A00004A651938ull; /* 10.0.19045.6456 */
+            if (GetEnvironmentVariableA("WXR_DEVICE_VERSION", e, sizeof e) && sscanf(e, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+                v = ((unsigned long long)(a & 0xFFFF) << 48) | ((unsigned long long)(b & 0xFFFF) << 32) |
+                    ((unsigned long long)(c & 0xFFFF) << 16) | (d & 0xFFFF);
+            }
+        }
+        *ver = v;
     }
     if (family) {
         *family = 3;
@@ -796,7 +811,7 @@ __declspec(dllexport) HRESULT WINAPI RoRegisterActivationFactories(void **ids, v
         return S_OK;
     }
     if (!f) {
-        f = (F)GetProcAddress(LoadLibraryA("kxcom.dll"), "RoRegisterActivationFactories");
+        f = (F)wxr_com_host("RoRegisterActivationFactories");
     }
     hr = f ? f(ids, factories, n, cookie) : E_NOTIMPL;
     slog("[impl] RoRegisterActivationFactories(%u) -> 0x%08lX", n, (unsigned long)hr);
@@ -810,7 +825,7 @@ __declspec(dllexport) void WINAPI RoRevokeActivationFactories(void *cookie)
         return;
     }
     if (!f) {
-        f = (F)GetProcAddress(LoadLibraryA("kxcom.dll"), "RoRevokeActivationFactories");
+        f = (F)wxr_com_host("RoRevokeActivationFactories");
     }
     if (f) {
         f(cookie);

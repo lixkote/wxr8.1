@@ -239,6 +239,98 @@ __declspec(dllexport) UINT WINAPI GetSystemWindowsDirectoryW(LPWSTR buf, UINT cc
    as an image-resource datafile once per module; NULL for modules that are not the image's or have neither the .mun
    / .mui datafile mappings opened by mun_module (handles carry the datafile flag bits) */
 static HMODULE g_mun[256];
+/* the .mui of any module (image or not): <module dir>\en-US\<name>.mui, else the image's en-US copy. The .mun holds
+   only language-neutral resources, so string tables (RT_STRING: XAML's error and control strings) are looked up here.
+   Windows 8.1 with a non-English UI (pl-PL) does not fall back to en-US for these modules: FindResourceExW failed
+   with 126 for LANG_NEUTRAL and for 0x409, XAML's string load returned 0x8007007E and the first frame (or the
+   AutoSuggestBox template) was abandoned with an unhandled 0x80040111. */
+static HMODULE g_muimod[96], g_muires[96];
+static int g_nmui;
+static HMODULE mui_module(HMODULE mod)
+{
+    WCHAR mp[MAX_PATH], p[MAX_PATH], *nm;
+    HMODULE r = NULL;
+    int i;
+    if (!mod) {
+        return NULL;
+    }
+    alock(1);
+    for (i = 0; i < g_nmui; i++) {
+        if (g_muimod[i] == mod) {
+            r = g_muires[i];
+            alock(0);
+            return r;
+        }
+    }
+    alock(0);
+    if ((ULONG_PTR)mod & 3) {
+        /* a datafile mapping (WXR hands out the image DLL itself for LoadLibraryExW("windows.ui.xaml.dll",
+           AS_DATAFILE); its strings are in the .mui): name from the mapped file, directory from the image list */
+        typedef DWORD(WINAPI * GMF)(HANDLE, void *, WCHAR *, DWORD);
+        static GMF gmf;
+        WCHAR dp[MAX_PATH];
+        if (!gmf) {
+            gmf = (GMF)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetMappedFileNameW");
+        }
+        if (!gmf || !gmf(GetCurrentProcess(), (void *)((ULONG_PTR)mod & ~(ULONG_PTR)3), dp, MAX_PATH) ||
+            !wcsrchr(dp, L'\\')) {
+            return NULL;
+        }
+        lstrcpynW(mp, g_wxr_img, MAX_PATH);
+        alock(1);
+        act_init();
+        alock(0);
+        for (i = 0; i < g_ndll; i++) {
+            if (!lstrcmpiW(g_dllname[i], wcsrchr(dp, L'\\') + 1)) {
+                lstrcpynW(mp, g_dllpath[i], MAX_PATH);
+                if (wcsrchr(mp, L'\\')) {
+                    *wcsrchr(mp, L'\\') = 0;
+                }
+                break;
+            }
+        }
+        if (lstrlenW(mp) + lstrlenW(wcsrchr(dp, L'\\')) + 1 >= MAX_PATH) {
+            return NULL;
+        }
+        lstrcatW(mp, wcsrchr(dp, L'\\'));
+    } else if (!GetModuleFileNameW(mod, mp, MAX_PATH)) {
+        return NULL;
+    }
+    if (!(nm = wcsrchr(mp, L'\\'))) {
+        return NULL;
+    }
+    *nm++ = 0;
+    /* already a .mui: nothing further to look in */
+    if (lstrlenW(nm) > 4 && !lstrcmpiW(nm + lstrlenW(nm) - 4, L".mui")) {
+        return NULL;
+    }
+    _snwprintf(p, MAX_PATH, L"%ls\\en-US\\%ls.mui", mp, nm);
+    r = LoadLibraryExW(p, NULL, 0x20 | 0x2);
+    if (!r) {
+        _snwprintf(p, MAX_PATH, L"%ls\\en-US\\%ls.mui", g_wxr_img, nm);
+        r = LoadLibraryExW(p, NULL, 0x20 | 0x2);
+    }
+    slog("[res] %ls: language resources %ls %s", nm, p, r ? "loaded" : "absent");
+    alock(1);
+    if (g_nmui < 96) {
+        g_muimod[g_nmui] = mod;
+        g_muires[g_nmui] = r;
+        g_nmui++;
+    }
+    alock(0);
+    return r;
+}
+static HRSRC res_find_any(HMODULE m, const WCHAR *type, const WCHAR *name, WORD lang)
+{
+    HRSRC r = FindResourceExW(m, type, name, lang);
+    if (!r && lang != 0x409) {
+        r = FindResourceExW(m, type, name, 0x409);
+    }
+    if (!r && lang) {
+        r = FindResourceExW(m, type, name, 0);
+    }
+    return r;
+}
 static HMODULE mun_module(HMODULE mod)
 {
     HMODULE *mun = g_mun;
@@ -285,9 +377,10 @@ static HMODULE mun_owner_of(const void *p)
     if (!p) {
         return NULL;
     }
-    for (i = 0; i < 256; i++) {
-        if (g_mun[i]) {
-            BYTE *b = (BYTE *)((ULONG_PTR)g_mun[i] & ~(ULONG_PTR)3);
+    for (i = 0; i < 256 + 96; i++) {
+        HMODULE cand = i < 256 ? g_mun[i] : (i - 256 < g_nmui ? g_muires[i - 256] : NULL);
+        if (cand) {
+            BYTE *b = (BYTE *)((ULONG_PTR)cand & ~(ULONG_PTR)3);
             IMAGE_DOS_HEADER *dh = (IMAGE_DOS_HEADER *)b;
             SIZE_T sz = 0;
             if (dh->e_magic == IMAGE_DOS_SIGNATURE) {
@@ -309,7 +402,7 @@ static HMODULE mun_owner_of(const void *p)
                 }
             }
             if ((const BYTE *)p >= b && (const BYTE *)p < b + sz) {
-                return g_mun[i];
+                return cand;
             }
         }
     }
@@ -324,8 +417,35 @@ __declspec(dllexport) HRSRC WINAPI WxrFindResourceExW(HMODULE mod, const WCHAR *
 {
     HRSRC r = FindResourceExW(mod, type, name, lang);
     HMODULE mun;
-    if (!r && mod && (mun = mun_module(mod)) != NULL) {
+    DWORD e;
+    if (r || !mod) {
+        return r;
+    }
+    e = GetLastError();
+    if ((mun = mun_module(mod)) != NULL) {
         r = FindResourceExW(mun, type, name, lang);
+    }
+    if (!r && (mun = mui_module(mod)) != NULL) {
+        r = res_find_any(mun, type, name, lang);
+    }
+    if (!r) {
+        WCHAR mn[MAX_PATH] = L"?";
+        static volatile LONG nl;
+        GetModuleFileNameW(mod, mn, MAX_PATH);
+        if (InterlockedIncrement(&nl) <= 40) {
+            if ((ULONG_PTR)mod & 3) {
+                typedef DWORD(WINAPI * GMF)(HANDLE, void *, WCHAR *, DWORD);
+                GMF gmf = (GMF)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetMappedFileNameW");
+                if (gmf) {
+                    gmf(GetCurrentProcess(), (void *)((ULONG_PTR)mod & ~(ULONG_PTR)3), mn, MAX_PATH);
+                }
+            }
+            slog("[res] FindResourceExW(%ls, type %ls%u, name #%u, lang 0x%x) not found (%lu)",
+                 wcsrchr(mn, L'\\') ? wcsrchr(mn, L'\\') + 1 : mn, IS_INTRESOURCE(type) ? L"#" : type,
+                 IS_INTRESOURCE(type) ? (unsigned)(ULONG_PTR)type : 0,
+                 IS_INTRESOURCE(name) ? (unsigned)(ULONG_PTR)name : 0, lang, e);
+        }
+        SetLastError(e);
     }
     return r;
 }
@@ -335,6 +455,9 @@ __declspec(dllexport) HRSRC WINAPI WxrFindResourceW(HMODULE mod, const WCHAR *na
     HMODULE mun;
     if (!r && mod && (mun = mun_module(mod)) != NULL) {
         r = FindResourceW(mun, name, type);
+    }
+    if (!r && mod && (mun = mui_module(mod)) != NULL) {
+        r = res_find_any(mun, type, name, 0);
     }
     return r;
 }
@@ -353,6 +476,9 @@ __declspec(dllexport) int WINAPI WxrLoadStringW(HINSTANCE mod, UINT id, WCHAR *b
     int r = LoadStringW(mod, id, buf, n);
     HMODULE mun;
     if (!r && mod && (mun = mun_module(mod)) != NULL) {
+        r = LoadStringW(mun, id, buf, n);
+    }
+    if (!r && mod && (mun = mui_module(mod)) != NULL) {
         r = LoadStringW(mun, id, buf, n);
     }
     return r;

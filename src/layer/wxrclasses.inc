@@ -784,8 +784,14 @@ static HRESULT com_storage_first(const GUID *clsid, IUnknown *outer, const GUID 
 static int com_preferred(const GUID *clsid)
 {
     unsigned i;
+    /* Windows 8+ registers most of these classes itself (MRT, DirectManipulation, Media Engine, AppX packaging...),
+       in versions Win10 callers cannot drive (8.1's MrmCoreR under Win10 XAML read address 0xC): the Win10 DLL wins
+       for every listed class there. Windows 7 registers few of them, so only the prefer = 1 ones. Real version from
+       KUSER_SHARED_DATA (Second System reports 10.0). */
+    int win8 = *(const volatile ULONG *)(ULONG_PTR)0x7FFE026C > 6 ||
+               (*(const volatile ULONG *)(ULONG_PTR)0x7FFE026C == 6 && *(const volatile ULONG *)(ULONG_PTR)0x7FFE0270 >= 2);
     for (i = 0; i < sizeof g_comcls / sizeof g_comcls[0]; i++) {
-        if (g_comcls[i].prefer && !memcmp(&g_comcls[i].clsid, clsid, sizeof(GUID))) {
+        if ((g_comcls[i].prefer || win8) && !memcmp(&g_comcls[i].clsid, clsid, sizeof(GUID))) {
             return 1;
         }
     }

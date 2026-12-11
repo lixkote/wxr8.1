@@ -28,6 +28,24 @@ __declspec(dllexport) LONG WINAPI AppPolicyGetLifecycleManagement(HANDLE token, 
     }
     return ERROR_SUCCESS;
 }
+/* The rest of api-ms-win-appmodel-runtime-l1-1-2's AppPolicy* family (Windows 10 1607+), asked by .NET Native and the
+   VC++ runtime. Answers as Windows 10 gives a UWP app of the process's package, else a desktop app; file access stays
+   Full (WXR apps are not in an app container). [impl] */
+#define WXR_APPPOLICY(name, uwp, desk)                                                                               \
+    __declspec(dllexport) LONG WINAPI name(HANDLE token, int *policy)                                              \
+    {                                                                                                              \
+        (void)token;                                                                                               \
+        if (!policy) {                                                                                             \
+            return ERROR_INVALID_PARAMETER;                                                                        \
+        }                                                                                                          \
+        *policy = pkg_is_uwp_app() ? (uwp) : (desk);                                                               \
+        return ERROR_SUCCESS;                                                                                      \
+    }
+WXR_APPPOLICY(AppPolicyGetThreadInitializationType, 1 /* InitializeWinRT */, 0 /* None */)
+WXR_APPPOLICY(AppPolicyGetProcessTerminationMethod, 1 /* TerminateProcess */, 0 /* ExitProcess */)
+WXR_APPPOLICY(AppPolicyGetShowDeveloperDiagnostic, 0 /* None */, 1 /* ShowUI */)
+WXR_APPPOLICY(AppPolicyGetClrCompat, 2 /* Universal */, 1 /* ClassicDesktop */)
+WXR_APPPOLICY(AppPolicyGetCreateFileAccess, 0 /* Full */, 0 /* Full */)
 /* MFCreateAudioRenderer / MFCreateAudioRendererActivate: Win10 mfcore's streaming audio renderer, from the image
    (the plain name would bind to Win7's mf.dll, whose renderer the Win10 pipeline cannot drive) */
 static FARPROC mfcore_fn(const char *name)
@@ -592,4 +610,13 @@ static HRESULT try_dll(int d, void *hs, void **f)
         return REGDB_E_CLASSNOTREG;
     }
     return g(hs, f);
+}
+/* FlsGetValue2 (Windows 11, api-ms-win-core-fibers-l1-1-2): FlsGetValue without touching the last error. The VC++
+   runtime of current VCLibs (14.0.33519) looks it up at run time. [impl] */
+__declspec(dllexport) PVOID WINAPI FlsGetValue2(DWORD index)
+{
+    DWORD le = GetLastError();
+    PVOID v = FlsGetValue(index);
+    SetLastError(le);
+    return v;
 }

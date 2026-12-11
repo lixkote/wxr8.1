@@ -1,42 +1,76 @@
-/* wxrlaunch.inc - starting a packaged app of a WXR root on Windows 7 (shared by wxrrun --wxr and the broker wxrsvc --wxr).
+/* wxrlaunch.inc - starting a packaged app of a WXR root on Windows 8.1 (shared by wxrrun --wxr and the broker wxrsvc --wxr).
    The includer defines WXR_OUT(fmt, ...) for log lines.
-   1. Windows 7's CreateProcess refuses (error 193) an exe whose subsystem version is above 6.1. kernel32 checks the version it gets back from
-      NtCreateUserProcess (PS_ATTRIBUTE_IMAGE_INFO -> SECTION_IMAGE_INFORMATION): kernel32's import of NtCreateUserProcess is hooked in this
-      process and the reported version lowered to 6.1. The file is not touched. (Under VxKex, kernel32 is already patched by VxKex.)
+   1. Windows 8.1's CreateProcess refuses (error 193) an exe whose subsystem version is above 6.3, and (error 4251) one marked
+      AppContainer outside an app container. kernel32/KernelBase check the version
+      they get back from NtCreateUserProcess (PS_ATTRIBUTE_IMAGE_INFO -> SECTION_IMAGE_INFORMATION): their imports of NtCreateUserProcess
+      are hooked in this process and the reported version lowered to 6.3. The file is not touched. (Second System also handles this
+      for processes under it; the hook is then a no-op.)
    2. The app starts suspended; its in-memory import directory is replaced by one import of wxrsys.dll (found through PATH = <root>\Layer).
       wxrsys's DllMain binds the exe's real imports and every WXR module after it (wxrldr.inc).
-   3. Activation by AUMID ("<PackageFamilyName>!<AppId>", as Win10's ApplicationActivationManager): the user's registered packages
+   3. Second System: this process (the broker, or wxrrun) runs under it, so the app does too, with the profile recorded for the app's
+      exe (wxr_ss.h: the WXR profile unless the user chose another one; Passive = without Second System).
+   4. Activation by AUMID ("<PackageFamilyName>!<AppId>", as Win10's ApplicationActivationManager): the user's registered packages
       (<root>\Users\<user>\packages.ini) and package records (<root>\ProgramData\Packages\<full>.ini [applications] Id=Executable|EntryPoint). */
+#include "../common/wxr_ss.h"
+#define WXR_SUBSYS_MAJOR 6 /* Windows 8.1 = 6.3 */
+#define WXR_SUBSYS_MINOR 3
 typedef LONG(NTAPI *PFN_NCUP_)(PHANDLE, PHANDLE, ACCESS_MASK, ACCESS_MASK, PVOID, PVOID, ULONG, ULONG, PVOID, PVOID,
                                PVOID);
-static PFN_NCUP_ g_ncup;
+/* one saved original per patched module (kernel32 and KernelBase, plus Second System's kernel32 wrapper when loaded) */
+#define WXR_NCUP_MAX 6
+static PFN_NCUP_ g_ncup[WXR_NCUP_MAX];
+static int g_nncup;
 typedef struct {
     ULONG_PTR Attribute;
     SIZE_T Size;
     ULONG_PTR Value;
     PSIZE_T ReturnLength;
 } PSATTR_;
-static LONG NTAPI hk_ncup(PHANDLE ph, PHANDLE th, ACCESS_MASK pa, ACCESS_MASK ta, PVOID poa, PVOID toa, ULONG pf,
-                          ULONG tf, PVOID pp, PVOID ci, PVOID al)
+static LONG ncup_common(int i, PHANDLE ph, PHANDLE th, ACCESS_MASK pa, ACCESS_MASK ta, PVOID poa, PVOID toa, ULONG pf,
+                        ULONG tf, PVOID pp, PVOID ci, PVOID al)
 {
-    LONG st = g_ncup(ph, th, pa, ta, poa, toa, pf, tf, pp, ci, al);
+    LONG st = g_ncup[i](ph, th, pa, ta, poa, toa, pf, tf, pp, ci, al);
     if (st >= 0 && al) {
-        SIZE_T total = *(SIZE_T *)al, n = (total - sizeof(SIZE_T)) / sizeof(PSATTR_), i;
+        SIZE_T total = *(SIZE_T *)al, n = (total - sizeof(SIZE_T)) / sizeof(PSATTR_), j;
         PSATTR_ *a = (PSATTR_ *)((BYTE *)al + sizeof(SIZE_T));
-        for (i = 0; i < n; i++) {
-            if ((a[i].Attribute & 0x3FFFF) == 6 /* PsAttributeImageInfo */ && a[i].Value && a[i].Size >= 0x30) {
-                USHORT *mi = (USHORT *)((BYTE *)a[i].Value + 0x24), *ma = mi + 1;
-                if (*ma > 6 || (*ma == 6 && *mi > 1)) {
-                    WXR_OUT("  [wxr]  exe subsystem version %u.%u reported to kernel32 as 6.1 (file unchanged)\n", *ma,
-                            *mi);
-                    *ma = 6;
-                    *mi = 1;
+        for (j = 0; j < n; j++) {
+            if ((a[j].Attribute & 0x3FFFF) == 6 /* PsAttributeImageInfo */ && a[j].Value && a[j].Size >= 0x30) {
+                USHORT *mi = (USHORT *)((BYTE *)a[j].Value + 0x24), *ma = mi + 1;
+                if (*ma > WXR_SUBSYS_MAJOR || (*ma == WXR_SUBSYS_MAJOR && *mi > WXR_SUBSYS_MINOR)) {
+                    WXR_OUT("  [wxr]  exe subsystem version %u.%u reported to kernel32 as %d.%d (file unchanged)\n", *ma,
+                            *mi, WXR_SUBSYS_MAJOR, WXR_SUBSYS_MINOR);
+                    *ma = WXR_SUBSYS_MAJOR;
+                    *mi = WXR_SUBSYS_MINOR;
+                }
+                /* SECTION_IMAGE_INFORMATION.DllCharacteristics (+0x2E): Windows 8+ refuses an exe marked
+                   IMAGE_DLLCHARACTERISTICS_APPCONTAINER (0x1000, every UWP app) outside an app container with
+                   ERROR_APPCONTAINER_REQUIRED (4251). WXR runs them as ordinary processes: the flag is hidden here. */
+                {
+                    USHORT *dc = (USHORT *)((BYTE *)a[j].Value + 0x2E);
+                    if (*dc & 0x1000) {
+                        WXR_OUT("  [wxr]  exe is marked AppContainer: reported to kernel32 without the flag (file unchanged)\n");
+                        *dc &= (USHORT)~0x1000;
+                    }
                 }
             }
         }
     }
     return st;
 }
+#define WXR_NCUP_HOOK(i)                                                                                             \
+    static LONG NTAPI hk_ncup##i(PHANDLE ph, PHANDLE th, ACCESS_MASK pa, ACCESS_MASK ta, PVOID poa, PVOID toa,       \
+                                 ULONG pf, ULONG tf, PVOID pp, PVOID ci, PVOID al)                                    \
+    {                                                                                                                  \
+        return ncup_common(i, ph, th, pa, ta, poa, toa, pf, tf, pp, ci, al);                                           \
+    }
+WXR_NCUP_HOOK(0)
+WXR_NCUP_HOOK(1)
+WXR_NCUP_HOOK(2)
+WXR_NCUP_HOOK(3)
+WXR_NCUP_HOOK(4)
+WXR_NCUP_HOOK(5)
+static void *const g_ncup_hooks[WXR_NCUP_MAX] = {(void *)hk_ncup0, (void *)hk_ncup1, (void *)hk_ncup2,
+                                                 (void *)hk_ncup3, (void *)hk_ncup4, (void *)hk_ncup5};
 static void *iat_patch(HMODULE mod, const char *dll, const char *fn, void *hook)
 {
     BYTE *b = (BYTE *)mod;
@@ -49,8 +83,10 @@ static void *iat_patch(HMODULE mod, const char *dll, const char *fn, void *hook)
     for (id = (IMAGE_IMPORT_DESCRIPTOR *)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress); id->Name; id++) {
         ULONGLONG *ilt, *iat;
         int i;
-        if (_stricmp((const char *)(b + id->Name), dll)) {
-            continue;
+        const char *in = (const char *)(b + id->Name);
+        if (_stricmp(in, dll) &&
+            !(!_stricmp(dll, "ntdll.dll") && (!_stricmp(in, "ntdlx.dll") || !_stricmp(in, "p_ntb.dll")))) {
+            continue; /* (under Second System the import may already name its ntdll wrapper) */
         }
         ilt = (ULONGLONG *)(b + (id->OriginalFirstThunk ? id->OriginalFirstThunk : id->FirstThunk));
         iat = (ULONGLONG *)(b + id->FirstThunk);
@@ -99,8 +135,8 @@ static int wxr_inject(HANDLE proc, const char *dll)
         WXR_OUT("  [wxr]  cannot read the exe headers\n");
         return 0;
     }
-    /* the block goes into the slack at the end of a writable section (VxKex refuses import tables outside the image:
-       STATUS_IMPORT_TABLE_TAMPERING_DETECTED; the loader writes the IAT, so the section must be writable) */
+    /* the block goes into the slack at the end of a writable section (loaders that check, as VxKex's did, refuse import tables
+       outside the image: STATUS_IMPORT_TABLE_TAMPERING_DETECTED; the loader writes the IAT, so the section must be writable) */
     {
         IMAGE_SECTION_HEADER sh[96];
         int ns = nt.FileHeader.NumberOfSections, s;
@@ -158,38 +194,18 @@ static int wxr_inject(HANDLE proc, const char *dll)
     WXR_OUT("  [wxr]  exe at %p: imports replaced in memory by %s (block at %p)\n", (void *)base, dll, rb);
     return 1;
 }
-/* VxKex is enabled per exact exe path (IFEO\<name>\VxKex_*\FilterFullPath + VerifierDlls=kexdll.dll), or inherited
-   from a VxKex parent */
-static int vxkex_enabled(const char *exe)
+/* Second System for an app: 2 = this process runs under Second System and the app will too (profile set),
+   1 = the app's exe is set to Passive (runs without Second System), 0 = this process does not run under Second System. */
+static int wxr_ss_for_exe(const char *exe, char *prof, DWORD cap)
 {
-    char key[400], sub[200], v[MAX_PATH];
-    const char *b = strrchr(exe, '\\');
-    HKEY k, s;
-    DWORD i, n, t;
-    int ok = 0;
-    if (GetModuleHandleA("KexDll.dll")) {
-        return 2; /* this process runs under VxKex: children inherit it */
+    char e[8];
+    prof[0] = 0;
+    if (!ss_active()) {
+        /* WXR_NO_SS=1: run without Second System on purpose (testing) */
+        return GetEnvironmentVariableA("WXR_NO_SS", e, sizeof e) && e[0] == '1' ? 1 : 0;
     }
-    snprintf(key, sizeof key, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\%s",
-             b ? b + 1 : exe);
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | KEY_WOW64_64KEY, &k)) {
-        return 0;
-    }
-    for (i = 0; !ok && (n = sizeof sub, RegEnumKeyExA(k, i, sub, &n, NULL, NULL, NULL, NULL)) == 0; i++) {
-        if (RegOpenKeyExA(k, sub, 0, KEY_READ | KEY_WOW64_64KEY, &s)) {
-            continue;
-        }
-        n = sizeof v;
-        if (!RegQueryValueExA(s, "FilterFullPath", NULL, &t, (BYTE *)v, &n) && !_stricmp(v, exe)) {
-            n = sizeof v;
-            if (!RegQueryValueExA(s, "VerifierDlls", NULL, &t, (BYTE *)v, &n) && strstr(_strlwr(v), "kexdll")) {
-                ok = 1;
-            }
-        }
-        RegCloseKey(s);
-    }
-    RegCloseKey(k);
-    return ok;
+    ss_prepare_exe(exe, prof, cap);
+    return _stricmp(prof, "Passive") ? 2 : 1;
 }
 /* the environment every app of the root inherits (set once in this process) */
 static int wxr_env(const char *root)
@@ -222,16 +238,173 @@ static int wxr_env(const char *root)
     }
     SetEnvironmentVariableA("PATH", path);
     free(path);
-    if (!GetModuleHandleA("KexDll.dll")) {
-        g_ncup = (PFN_NCUP_)iat_patch(GetModuleHandleA("kernel32.dll"), "ntdll.dll", "NtCreateUserProcess",
-                                      (void *)hk_ncup);
-        if (!g_ncup) {
-            WXR_OUT("  [wxr]  cannot hook kernel32's NtCreateUserProcess: exes with a Win10 subsystem version will "
-                    "fail with error 193\n");
+    /* CreateProcessInternalW is kernel32's on Windows 8.1 and KernelBase's on later builds; under Second System kernel32 is
+       also wrapped (pwrs_k32.dll / pwrb_k32.dll). Every one of them that imports NtCreateUserProcess is hooked. */
+    {
+        /* (under Second System "kernel32.dll" may name its wrapper; kernel33.dll / kernelbas0.dll are its aliases
+           for the real ones, unknown names outside it) */
+        static const char *mods[] = {"kernel32.dll", "kernelbase.dll", "kernel33.dll", "kernelbas0.dll",
+                                     "pwrs_k32.dll", "pwrb_k32.dll"};
+        HMODULE seen[WXR_NCUP_MAX];
+        int m, j, dup;
+        for (m = 0; m < (int)(sizeof mods / sizeof mods[0]) && g_nncup < WXR_NCUP_MAX; m++) {
+            HMODULE h = GetModuleHandleA(mods[m]);
+            void *o;
+            if (!h) {
+                continue;
+            }
+            for (j = 0, dup = 0; j < g_nncup; j++) {
+                dup |= seen[j] == h;
+            }
+            if (dup) {
+                continue;
+            }
+            o = iat_patch(h, "ntdll.dll", "NtCreateUserProcess", g_ncup_hooks[g_nncup]);
+            if (o) {
+                seen[g_nncup] = h;
+                g_ncup[g_nncup++] = (PFN_NCUP_)o;
+                WXR_OUT("  [wxr]  NtCreateUserProcess hooked in %s\n", mods[m]);
+            }
+        }
+        if (!g_nncup) {
+            WXR_OUT("  [wxr]  cannot hook NtCreateUserProcess in kernel32/KernelBase: exes with a Win10 subsystem version "
+                    "will fail with error 193 unless Second System handles them\n");
         }
     }
     done = 1;
     return 1;
+}
+/* Windows 8.1's kernel refuses to create a process from an exe marked IMAGE_DLLCHARACTERISTICS_APPCONTAINER (0x1000,
+   every UWP app) unless the token is an app container's: NtCreateUserProcess fails with PsCreateFailExeFormat and
+   KernelBase reports ERROR_APPCONTAINER_REQUIRED (4251). WXR runs apps as ordinary processes, so the flag is cleared in
+   the exe's PE header on disk (2 bytes, once; nothing at run time checks the package signature). Returns 0 when the
+   flag is set and could not be cleared. */
+static int wxr_clear_appcontainer(const char *exe)
+{
+    HANDLE f;
+    IMAGE_DOS_HEADER dos;
+    WORD dc;
+    DWORD n, off;
+    f = CreateFileA(exe, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        f = CreateFileA(exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) {
+            return 1; /* cannot even read it: CreateProcess will tell */
+        }
+        if (ReadFile(f, &dos, sizeof dos, &n, NULL) && n == sizeof dos && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+            SetFilePointer(f, dos.e_lfanew + 4 + 20 + 70, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+            ReadFile(f, &dc, 2, &n, NULL) && n == 2 && (dc & 0x1000)) {
+            CloseHandle(f);
+            WXR_OUT("  [wxr]  %s is marked AppContainer and cannot be opened for writing (error %lu)\n", exe,
+                    GetLastError());
+            return 0;
+        }
+        CloseHandle(f);
+        return 1;
+    }
+    /* DllCharacteristics: e_lfanew + signature (4) + IMAGE_FILE_HEADER (20) + 70 (same offset in PE32 and PE32+) */
+    if (!ReadFile(f, &dos, sizeof dos, &n, NULL) || n != sizeof dos || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        (off = dos.e_lfanew + 4 + 20 + 70, SetFilePointer(f, off, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) ||
+        !ReadFile(f, &dc, 2, &n, NULL) || n != 2) {
+        CloseHandle(f);
+        return 1;
+    }
+    if (dc & 0x1000) {
+        WORD nd = (WORD)(dc & ~0x1000);
+        if (SetFilePointer(f, off, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER || !WriteFile(f, &nd, 2, &n, NULL) ||
+            n != 2) {
+            WXR_OUT("  [wxr]  could not clear the AppContainer flag of %s (error %lu)\n", exe, GetLastError());
+            CloseHandle(f);
+            return 0;
+        }
+        WXR_OUT("  [wxr]  AppContainer flag cleared in %s (DllCharacteristics 0x%04X -> 0x%04X)\n", exe, dc, nd);
+    }
+    CloseHandle(f);
+    return 1;
+}
+/* Windows 8.1 also refuses to load a DLL marked AppContainer into a process that is not in one (LoadLibrary fails
+   with ERROR_NOT_APPCONTAINER, 4250: WinUI 2's Microsoft.UI.Xaml.dll under the Store). Every .exe/.dll of every
+   package in <root>\WindowsApps gets the flag cleared once; a marker file (.wxr-noac) in the package folder records
+   that the package is done. A file in use is left for the next start (no marker). */
+static int wxr_noac_dir(const char *dir, int *nclr)
+{
+    char pat[MAX_PATH], p[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    int ok = 1;
+    _snprintf(pat, MAX_PATH, "%s\\*", dir);
+    pat[MAX_PATH - 1] = 0;
+    if ((h = FindFirstFileA(pat, &fd)) == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    do {
+        size_t n = strlen(fd.cFileName);
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) {
+            continue;
+        }
+        _snprintf(p, MAX_PATH, "%s\\%s", dir, fd.cFileName);
+        p[MAX_PATH - 1] = 0;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                ok &= wxr_noac_dir(p, nclr);
+            }
+        } else if (n > 4 && (!_stricmp(fd.cFileName + n - 4, ".dll") || !_stricmp(fd.cFileName + n - 4, ".exe"))) {
+            HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            IMAGE_DOS_HEADER dos;
+            WORD dc = 0;
+            DWORD rd;
+            int flagged = 0;
+            if (f != INVALID_HANDLE_VALUE) {
+                flagged = ReadFile(f, &dos, sizeof dos, &rd, NULL) && rd == sizeof dos && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+                          SetFilePointer(f, dos.e_lfanew + 4 + 20 + 70, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+                          ReadFile(f, &dc, 2, &rd, NULL) && rd == 2 && (dc & 0x1000);
+                CloseHandle(f);
+            }
+            if (flagged) {
+                if (wxr_clear_appcontainer(p)) {
+                    ++*nclr;
+                } else {
+                    ok = 0;
+                }
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+}
+static void wxr_noac_packages(const char *root)
+{
+    char pat[MAX_PATH], dir[MAX_PATH], mk[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    _snprintf(pat, MAX_PATH, "%s\\WindowsApps\\*", root);
+    pat[MAX_PATH - 1] = 0;
+    if ((h = FindFirstFileA(pat, &fd)) == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        int n = 0;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') {
+            continue;
+        }
+        _snprintf(dir, MAX_PATH, "%s\\WindowsApps\\%s", root, fd.cFileName);
+        dir[MAX_PATH - 1] = 0;
+        _snprintf(mk, MAX_PATH, "%s\\.wxr-noac", dir);
+        mk[MAX_PATH - 1] = 0;
+        if (GetFileAttributesA(mk) != INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        if (wxr_noac_dir(dir, &n)) {
+            HANDLE f = CreateFileA(mk, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                CloseHandle(f);
+            }
+        }
+        if (n) {
+            WXR_OUT("  [wxr]  %s: AppContainer flag cleared in %d file(s)\n", fd.cFileName, n);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
 }
 /* starts exe (suspended, layer injected, resumed). Returns the process id or 0; err gets a message. */
 static DWORD wxr_start_exe(const char *root, const char *exe, const char *args, int debug, PROCESS_INFORMATION *pio,
@@ -240,13 +413,30 @@ static DWORD wxr_start_exe(const char *root, const char *exe, const char *args, 
     char cmd[4096], dir[MAX_PATH], *s;
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
-    int vk = vxkex_enabled(exe);
-    if (!vk) {
-        _snprintf(err, ecap, "VxKex is not enabled for %s (and the launcher does not run under VxKex)", exe);
+    char prof[64];
+    int ssm = wxr_ss_for_exe(exe, prof, sizeof prof);
+    if (!ssm) {
+        _snprintf(err, ecap,
+                  "the launcher does not run under Second System, so %s would not either (start it through wxr.exe, "
+                  "or set WXR_NO_SS=1 to run without Second System)",
+                  exe);
         return 0;
+    }
+    if (ssm == 2) {
+        WXR_OUT("  [wxr]  Second System profile for the app: %s\n", prof);
+    } else {
+        WXR_OUT("  [wxr]  the app runs without Second System (%s)\n", prof[0] ? "its profile is Passive" : "WXR_NO_SS=1");
     }
     if (!wxr_env(root)) {
         _snprintf(err, ecap, "the WXR layer is not installed in %s\\Layer", root);
+        return 0;
+    }
+    wxr_noac_packages(root);
+    if (!wxr_clear_appcontainer(exe)) {
+        _snprintf(err, ecap,
+                  "%s is marked AppContainer, which Windows 8.1 only starts inside an app container, and WXR could not "
+                  "clear the flag (is the file in use or read-only?)",
+                  exe);
         return 0;
     }
     _snprintf(cmd, sizeof cmd, "\"%s\"%s%s", exe, args && *args ? " " : "", args ? args : "");
@@ -257,7 +447,11 @@ static DWORD wxr_start_exe(const char *root, const char *exe, const char *args, 
     }
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED | (debug ? DEBUG_ONLY_THIS_PROCESS : 0), NULL,
+    /* debug: not created as a debuggee (DEBUG_ONLY_THIS_PROCESS): Second System's ntdll wrapper finishes setting up
+       the new process inside CreateProcess, and the debuggee's first event waited for a debugger loop that had not
+       started (wxrrun hung). The debugger attaches after the process runs (below). */
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED,
+                        NULL,
                         dir, &si, &pi)) {
         _snprintf(err, ecap, "CreateProcess(%s) failed, error %lu", exe, GetLastError());
         return 0;
@@ -270,6 +464,14 @@ static DWORD wxr_start_exe(const char *root, const char *exe, const char *args, 
         return 0;
     }
     ResumeThread(pi.hThread);
+    if (debug) {
+        if (DebugActiveProcess(pi.dwProcessId)) {
+            DebugSetProcessKillOnExit(TRUE);
+            WXR_OUT("  [wxr]  debugger attached to pid %lu\n", pi.dwProcessId);
+        } else {
+            WXR_OUT("  [wxr]  could not attach the debugger (error %lu): the app runs undebugged\n", GetLastError());
+        }
+    }
     if (pio) {
         *pio = pi;
     } else {

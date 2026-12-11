@@ -1,7 +1,7 @@
 # Runs an app installed in a WXR root under the debug launcher (wxrrun --wxr): Win10 files from the image, loader layer.
 # Usage: wxr_run.ps1 [-App calc|clock|media] [-Seconds 14] [-Root C:\WXR] [-Interactive]
 # Logs: logs\wxr_run.log (wxrrun), logs\wxr_sys.log (wxrsys + [ldr]).
-# The broker is <root>\Layer\wxrsvc.exe (the copy VxKex is enabled for; never out\wxrsvc.exe). It runs in WXR mode too (pristine CoreMessaging from the image, loader layer); log <root>\Logs\wxrsvc.log.
+# The broker is <root>\Layer\wxrsvc.exe (the copy the Second System profile WXR is recorded for; never out\wxrsvc.exe). It runs in WXR mode too (pristine CoreMessaging from the image, loader layer); log <root>\Logs\wxrsvc.log.
 param([string]$App = 'calc', [int]$Seconds = 14, [string]$Root = 'C:\WXR', [switch]$Interactive)
 $apps = @{ calc = @('Microsoft.WindowsCalculator_*_x64__8wekyb3d8bbwe', 'CalculatorApp', 'App.AppXwxr0calc0000000000000000000.mca', 'Calculator')
            clock = @('Microsoft.WindowsAlarms_*_x64__8wekyb3d8bbwe', 'Time', 'App.AppXwxr0clock000000000000000000.mca', 'Clock')

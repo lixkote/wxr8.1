@@ -427,6 +427,18 @@ __declspec(dllexport) HMODULE WINAPI LoadLibraryExW(LPCWSTR n, HANDLE file, DWOR
         SetLastError(ERROR_SUCCESS);
         return g_self;
     }
+    /* The app-model contracts (package identity, AppPolicy*): Windows 8.1's api-set schema stops at
+       api-ms-win-appmodel-runtime-l1-1-1 and Windows 7's has none (VxKex redirected them). .NET Native P/Invokes
+       api-ms-win-appmodel-runtime-l1-1-2 and fail-fasts on DllNotFoundException (the Store). wxrsys implements these
+       functions (GetCurrentPackage*, AppPolicy*), so it stands in for the contract. */
+    if (!m && n && !file && !(fl & 0x6A) && !wcschr(n, L'\\') && !_wcsnicmp(n, L"api-ms-win-appmodel-runtime-", 28)) {
+        static volatile LONG nl;
+        if (InterlockedIncrement(&nl) <= 20) {
+            slog("[ldr] LoadLibraryExW(%ls) failed; using wxrsys contract stand-in", n);
+        }
+        SetLastError(ERROR_SUCCESS);
+        return g_self;
+    }
     /* data-file loads of an image DLL's own name (XAML reads its error strings from
        LoadLibraryExW("windows.ui.xaml.dll", AS_DATAFILE)): Win7 has no such file in System32, so hand out the
        image's en-US\<name>.mui, which carries the string tables */
@@ -455,6 +467,15 @@ __declspec(dllexport) HMODULE WINAPI LoadLibraryExW(LPCWSTR n, HANDLE file, DWOR
     }
     /* any other bare name of an image DLL the system cannot find (XAML loads Windows.UI.Xaml.Controls.dll and its
        theme DLLs as data files from System32): the image's file */
+    if (!m && n && (wcschr(n, L'\\') || wcschr(n, L'/'))) {
+        /* full-path loads used to fail silently (XAML's 0x8007007E bursts) */
+        DWORD le = GetLastError();
+        static volatile LONG nl;
+        if (InterlockedIncrement(&nl) <= 60) {
+            slog("[ldr] LoadLibraryExW(%ls, 0x%lx) failed %lu (from %p)", n, fl, le, ra);
+        }
+        SetLastError(le);
+    }
     if (m || !n || wcschr(n, L'\\') || wcschr(n, L'/')) {
         return m;
     }
@@ -497,6 +518,42 @@ __declspec(dllexport) HMODULE WINAPI LoadLibraryExW(LPCWSTR n, HANDLE file, DWOR
         SetLastError(le);
         return NULL;
     }
+}
+/* LoadPackagedLibrary (forced): Windows 8.1's needs real package identity (WXR's is our own), so it answers
+   APPMODEL_ERROR_NO_PACKAGE / not found. Resolved here against the package directory, as Windows does. */
+__declspec(dllexport) LONG WINAPI GetCurrentPackagePath(UINT32 *len, PWSTR out);
+__declspec(dllexport) HMODULE WINAPI LoadPackagedLibrary(LPCWSTR n, DWORD reserved)
+{
+    typedef HMODULE(WINAPI * F)(LPCWSTR, DWORD);
+    static F f;
+    HMODULE m = NULL;
+    DWORD le;
+    WCHAR p[MAX_PATH + 64];
+    UINT32 len = MAX_PATH;
+    if (!f) {
+        f = (F)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "LoadPackagedLibrary");
+    }
+    if (n && !wcschr(n, L':') && GetCurrentPackagePath(&len, p) == 0 && lstrlenW(p) + lstrlenW(n) + 2 < MAX_PATH) {
+        lstrcatW(p, L"\\");
+        lstrcatW(p, n);
+        if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) {
+            m = LoadLibraryExW(p, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+    }
+    if (!m && f) {
+        m = f(n, reserved);
+    }
+    le = GetLastError();
+    {
+        static volatile LONG nl;
+        if (InterlockedIncrement(&nl) <= 60) {
+            slog("[ldr] LoadPackagedLibrary(%ls) -> %p%s", n ? n : L"(null)", (void *)m, m ? "" : " FAILED");
+        }
+    }
+    if (!m) {
+        SetLastError(le ? le : ERROR_MOD_NOT_FOUND);
+    }
+    return m;
 }
 /* Win10 code probes api-set names with GetModuleHandleW (CoreMessaging ties itself to the thread's message loop only
    when ext-ms-win-rtcore-ntuser-window-ext answers): the module the loader binds that api set to (wxr_module_for). */

@@ -57,7 +57,9 @@ static volatile LONG g_wxr_nthunk, g_wxr_nbind;
 
 /* the forced list: wxrsys's version wins over the host's for WXR modules */
 static const char *const g_wxr_forced[] = {
-        "InternetSetOptionW", "HttpAddRequestHeadersA", "HttpAddRequestHeadersW", "CoCreateFreeThreadedMarshaler",
+        "InternetSetOptionW", "HttpAddRequestHeadersA", "HttpAddRequestHeadersW", "HttpQueryInfoA", "HttpQueryInfoW", "LoadPackagedLibrary", "InternetReadFile", "InternetReadFileExA",
+        "InternetReadFileExW", "InternetQueryDataAvailable", "HttpSendRequestW", "ExitProcess", "TerminateProcess",
+        "InternetSetStatusCallback", "InternetSetStatusCallbackA", "InternetSetStatusCallbackW", "CoCreateFreeThreadedMarshaler",
         "GetRestrictedErrorInfo", "AppPolicyGetWindowingModel", "PSLookupPropertyHandlerCLSIDAndPath",
         "PSLookupPropertyHandlerCLSID", "RoGetActivationFactory", "RoActivateInstance", "CreateUri",
         "PrivateCoInternetCombineIUri", "UpdateScalingInfoCache", "RegisterWindowMonitorChangeListener",
@@ -105,6 +107,27 @@ static const char *const g_wxr_forced[] = {
         "AppXGetOSMaxVersionTested", "GetStringValueForManifestField", "GetProcessDpiAwarenessInternal",
         "SetProcessDpiAwarenessInternal", "GetWindowDpiAwarenessContext", "AreDpiAwarenessContextsEqual",
         "GetAwarenessFromDpiAwarenessContext",
+        /* Windows 8.1 has these natively (Windows 7 did not, so wxrsys answered without being forced): WXR's world
+           must still answer them. ALPC: the registrar's port lives under \RPC Control (alpc_remap) and ports are not
+           waitable before Windows 10 (completion packets emulated); WNF is emulated; packages, app state and MUI
+           strings are WXR's, not Windows 8.1's AppX store. */
+        "NtAlpcConnectPortEx", "NtCreateWaitCompletionPacket", "NtAssociateWaitCompletionPacket",
+        "NtCancelWaitCompletionPacket", "TpSetWaitEx", "NtQueryWnfStateData", "ZwQueryWnfStateData",
+        "RtlUnsubscribeWnfNotificationWithCompletionCallback", "RtlAllocateWnfSerializationGroup", "GetPackageInfo",
+        "OpenPackageInfoByFullName", "ClosePackageInfo", "GetPackageResourcesProperty", "GetStagedPackageOrigin",
+        "PackageNameAndPublisherIdFromFamilyName", "QuirkIsEnabledForPackage", "PsmGetKeyFromProcess",
+        "PsmGetKeyFromToken", "PsmGetPackageFullNameFromKey", "GetStateRootFolder", "GetSystemAppDataKey",
+        "GetStateFolder", "RtlGetAppContainerNamedObjectPath", "RtlIsParentOfChildAppContainer", "SHLoadIndirectString",
+        "SHGetKnownFolderPath", "_OpenMuiStringCache", "_GetMUIStringFromCache", "_AddMUIStringToCache",
+        "AcquireStateLock", "ReleaseStateLock", "CreateStateLock", "CloseStateLock", "OpenState", "OpenStateExplicit",
+        "CloseState", "CreateStateContainer", "CreateStateSubcontainer", "DeleteStateContainer",
+        "DuplicateStateContainerHandle", "CloseStateContainer", "EnumerateStateContainerItems",
+        "QueryStateContainerItemInfo", "ReadStateContainerValue", "WriteStateContainerValue",
+        "DeleteStateContainerValue", "GetStateContainerDepth", "CreateStateAtom", "OpenStateAtom", "CloseStateAtom",
+        "CommitStateAtom", "ReadStateAtomValue", "WriteStateAtomValue", "DeleteStateAtomValue",
+        "EnumerateStateAtomValues", "QueryStateAtomValueInfo", "GetSerializedAtomBytes", "GetStateVersion",
+        "SetStateVersion", "CreateStateChangeNotification", "CloseStateChangeNotification",
+        "SubscribeStateChangeNotification", "UnsubscribeStateChangeNotification", "PublishStateChangeNotification",
         /* delay loads of WXR modules bind through these rules */
         "ResolveDelayLoadedAPI", "ResolveDelayLoadsFromDll", "LoadLibraryExA", 0};
 static int wxr_forced(const char *n)
@@ -474,6 +497,60 @@ static FARPROC wxr_export(HMODULE m, const char *name, int ord, int depth)
     return (FARPROC)(b + rva);
 }
 
+/* The VC++ runtime's exception machinery for api-ms-win-crt-private-l1-1-0 (__CxxFrameHandler4, __std_terminate,
+   __uncaught_exceptions, ...). Windows 10 maps that contract to its msvcrt.dll; Windows 8.1's UCRT forwarder points
+   at a ucrtbase without them (on Windows 7 VxKex answered). A thunk there breaks C++ exception handling (endless
+   unwinding, then a stack overflow: the Store). Taken from the VC++ runtime: the system's vcruntime140(_1).dll
+   (VC++ 2019+ redistributable), else the VCLibs framework package's *_app copies in <root>\WindowsApps. */
+static FARPROC wxr_crt_private(const char *name)
+{
+    static HMODULE mods[4];
+    static volatile LONG done;
+    int i;
+    if (!InterlockedCompareExchange(&done, 1, 0)) {
+        static const WCHAR *const sys[2] = {L"vcruntime140_1.dll", L"vcruntime140.dll"};
+        static const WCHAR *const app[2] = {L"vcruntime140_1_app.dll", L"vcruntime140_app.dll"};
+        WCHAR p[MAX_PATH], pat[MAX_PATH];
+        WIN32_FIND_DATAW fd;
+        HANDLE h;
+        int n = 0;
+        if (GetSystemDirectoryW(p, MAX_PATH)) {
+            for (i = 0; i < 2; i++) {
+                WCHAR f[MAX_PATH];
+                _snwprintf(f, MAX_PATH, L"%ls\\%ls", p, sys[i]);
+                f[MAX_PATH - 1] = 0;
+                if (wxr_file_exists(f) && (mods[n] = r_LoadLibraryExW(f, NULL, 0)) != NULL) {
+                    n++;
+                }
+            }
+        }
+        _snwprintf(pat, MAX_PATH, L"%ls\\WindowsApps\\Microsoft.VCLibs.140.00_*_x64__8wekyb3d8bbwe", g_wxr_root);
+        pat[MAX_PATH - 1] = 0;
+        if ((h = FindFirstFileW(pat, &fd)) != INVALID_HANDLE_VALUE) {
+            WCHAR dir[MAX_PATH];
+            _snwprintf(dir, MAX_PATH, L"%ls\\WindowsApps\\%ls", g_wxr_root, fd.cFileName);
+            dir[MAX_PATH - 1] = 0;
+            FindClose(h);
+            for (i = 0; i < 2 && n < 4; i++) {
+                WCHAR f[MAX_PATH];
+                _snwprintf(f, MAX_PATH, L"%ls\\%ls", dir, app[i]);
+                f[MAX_PATH - 1] = 0;
+                if (wxr_file_exists(f) && (mods[n] = r_LoadLibraryExW(f, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)) != NULL) {
+                    n++;
+                }
+            }
+        }
+        slog("[ldr] VC++ runtime for api-ms-win-crt-private: %d module(s)%ls", n,
+             n ? L"" : L" (install the VC++ 2015-2022 x64 redistributable)");
+    }
+    for (i = 0; i < 4; i++) {
+        FARPROC f;
+        if (mods[i] && (f = GetProcAddress(mods[i], name)) != NULL) {
+            return f;
+        }
+    }
+    return NULL;
+}
 /* one function of an imported DLL: see the binding rules at the top */
 static FARPROC wxr_proc(WxrDll_ *d, const char *name, int ord, int depth)
 {
@@ -535,6 +612,10 @@ static FARPROC wxr_proc(WxrDll_ *d, const char *name, int ord, int depth)
             if (hm && (p = GetProcAddress(hm, name)) != NULL) {
                 return p;
             }
+        }
+        if (!_strnicmp(d->name, "api-ms-win-crt-", 15) && (p = wxr_crt_private(name)) != NULL) {
+            slog("[ldr] %s!%s -> VC++ runtime %p", d->name, name, (void *)p);
+            return p;
         }
     }
     return wxr_thunk(d->name, name, ord);
@@ -794,6 +875,11 @@ static void wxr_on_map(BYTE *base, LONG st)
     if (!r && g_nwm < 1024) {
         r = &g_wm[g_nwm++];
     }
+    if (r && r->base == base && h->OptionalHeader.AddressOfEntryPoint >= h->OptionalHeader.SizeOfImage) {
+        wxr_lock(0); /* the same view again: its entry point is our stub already (past the image); the record keeps the
+                        real imports and entry point */
+        return;
+    }
     stub = r ? wxr_near_stub(base, h->OptionalHeader.SizeOfImage) : NULL;
     if (r && stub) {
         memset(r, 0, sizeof *r);
@@ -810,8 +896,41 @@ static void wxr_on_map(BYTE *base, LONG st)
         return;
     }
     if (VirtualProtect(base, h->OptionalHeader.SizeOfHeaders, PAGE_READWRITE, &old)) {
-        h->OptionalHeader.DataDirectory[1].VirtualAddress = 0;
-        h->OptionalHeader.DataDirectory[1].Size = 0;
+        /* Windows 8.1's loader (LdrpMapAndSnapDependency) walks the import descriptors without checking that the
+           import directory exists: an emptied directory (VirtualAddress 0, as on Windows 7) made it read address 0xC.
+           So the directory points at one all-zero descriptor (the terminator) in the zero tail of the header page,
+           after the section table; Windows 7 accepts that as well. */
+        DWORD empty = 0, lim, a;
+        {
+            IMAGE_SECTION_HEADER *sh = IMAGE_FIRST_SECTION(h);
+            DWORD from = (DWORD)((BYTE *)(sh + h->FileHeader.NumberOfSections) - base), first = 0x1000;
+            int k;
+            for (k = 0; k < h->FileHeader.NumberOfSections; k++) {
+                if (sh[k].VirtualAddress && sh[k].VirtualAddress < first) {
+                    first = sh[k].VirtualAddress;
+                }
+            }
+            lim = first < 0x1000 ? first : 0x1000; /* the header page: zero beyond SizeOfHeaders */
+            for (a = (from + 7) & ~7u; !empty && a + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= lim; a += 8) {
+                BYTE *q = base + a;
+                int z = 1, j;
+                for (j = 0; j < (int)sizeof(IMAGE_IMPORT_DESCRIPTOR) && z; j++) {
+                    z = !q[j];
+                }
+                if (z) {
+                    empty = a;
+                }
+            }
+        }
+        if (empty && empty + sizeof(IMAGE_IMPORT_DESCRIPTOR) > h->OptionalHeader.SizeOfHeaders &&
+            !VirtualProtect(base, empty + sizeof(IMAGE_IMPORT_DESCRIPTOR), PAGE_READWRITE, &a)) {
+            empty = 0;
+        }
+        if (!empty) {
+            slog("[ldr] %ls: no room for an empty import table in the header page", path);
+        }
+        h->OptionalHeader.DataDirectory[1].VirtualAddress = empty;
+        h->OptionalHeader.DataDirectory[1].Size = empty ? sizeof(IMAGE_IMPORT_DESCRIPTOR) : 0;
         h->OptionalHeader.DataDirectory[11].VirtualAddress = 0;
         /* bound imports */
         h->OptionalHeader.DataDirectory[11].Size = 0;
@@ -856,22 +975,119 @@ static void wxr_on_map(BYTE *base, LONG st)
         slog("[ldr] mapped %ls at %p", path, (void *)base);
     }
 }
+/* Nesting: Second System redirects the real ntdll's NtMapViewOfSection stub into its ntdlx.dll, so with both
+   hooked one mapping passes through both. Only the outermost hook on a thread handles the view: a second pass would
+   read the headers the first one already changed (imports gone, entry point redirected) and lose the module. */
+static DWORD g_map_tls = TLS_OUT_OF_INDEXES;
+static int wxr_map_enter(void)
+{
+    ULONG_PTR d;
+    if (g_map_tls == TLS_OUT_OF_INDEXES) {
+        return 1;
+    }
+    d = (ULONG_PTR)TlsGetValue(g_map_tls);
+    TlsSetValue(g_map_tls, (void *)(d + 1));
+    return d == 0;
+}
+static void wxr_map_leave(void)
+{
+    if (g_map_tls != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(g_map_tls, (void *)((ULONG_PTR)TlsGetValue(g_map_tls) - 1));
+    }
+}
 static LONG NTAPI wxr_map_hook(HANDLE sec, HANDLE proc, PVOID *base, ULONG_PTR zb, SIZE_T commit, PLARGE_INTEGER off,
                                PSIZE_T vsize, DWORD inh, ULONG at, ULONG prot)
 {
-    LONG st = g_map_orig(sec, proc, base, zb, commit, off, vsize, inh, at, prot);
-    if (st >= 0 && base && *base && (proc == GetCurrentProcess() || GetProcessId(proc) == GetCurrentProcessId())) {
+    DWORD le0 = GetLastError();
+    int outer = wxr_map_enter();
+    LONG st;
+    SetLastError(le0);
+    st = g_map_orig(sec, proc, base, zb, commit, off, vsize, inh, at, prot);
+    le0 = GetLastError();
+    wxr_map_leave();
+    SetLastError(le0);
+    if (outer && st >= 0 && base && *base && (proc == GetCurrentProcess() || GetProcessId(proc) == GetCurrentProcessId())) {
         DWORD le = GetLastError();
         wxr_on_map((BYTE *)*base, st);
         SetLastError(le);
     }
     return st;
 }
-/* inline hook of the ntdll syscall stub (mov r10,rcx; mov eax,N; syscall; ret; 5-byte nop) or of a hook someone
-   already put there */
-static int wxr_hook_map(void)
+/* Second System's ntdlx.dll is a whole ntdll of its own (own loader, own syscall stubs): images it maps never pass
+   through the real ntdll's stub, so its NtMapViewOfSection is hooked as well */
+static PFN_NtMapView_ g_map_orig2;
+static LONG NTAPI wxr_map_hook2(HANDLE sec, HANDLE proc, PVOID *base, ULONG_PTR zb, SIZE_T commit, PLARGE_INTEGER off,
+                                PSIZE_T vsize, DWORD inh, ULONG at, ULONG prot)
 {
-    BYTE *f = (BYTE *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtMapViewOfSection"), *o;
+    DWORD le0 = GetLastError();
+    int outer = wxr_map_enter();
+    LONG st;
+    SetLastError(le0);
+    st = g_map_orig2(sec, proc, base, zb, commit, off, vsize, inh, at, prot);
+    le0 = GetLastError();
+    wxr_map_leave();
+    SetLastError(le0);
+    if (outer && st >= 0 && base && *base && (proc == GetCurrentProcess() || GetProcessId(proc) == GetCurrentProcessId())) {
+        DWORD le = GetLastError();
+        wxr_on_map((BYTE *)*base, st);
+        SetLastError(le);
+    }
+    return st;
+}
+/* an export by name, read from the export table (not GetProcAddress: under Second System a module handle and
+   GetProcAddress can be redirected to the wrapper) */
+static BYTE *wxr_ldr_export(BYTE *b, const char *name)
+{
+    IMAGE_NT_HEADERS64 *nh = wxr_nt(b);
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_EXPORT_DIRECTORY *ed;
+    DWORD *nm, i;
+    if (!nh) {
+        return NULL;
+    }
+    dd = &nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->VirtualAddress) {
+        return NULL;
+    }
+    ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    nm = (DWORD *)(b + ed->AddressOfNames);
+    for (i = 0; i < ed->NumberOfNames; i++) {
+        if (!strcmp((const char *)(b + nm[i]), name)) {
+            WORD o = ((WORD *)(b + ed->AddressOfNameOrdinals))[i];
+            DWORD rva = o < ed->NumberOfFunctions ? ((DWORD *)(b + ed->AddressOfFunctions))[o] : 0;
+            if (!rva || (rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size)) {
+                return NULL; /* forwarder */
+            }
+            return b + rva;
+        }
+    }
+    return NULL;
+}
+/* a loaded module by base name, from the PEB's load-order list (GetModuleHandle("ntdll.dll") may answer with
+   Second System's ntdlx.dll) */
+static BYTE *wxr_peb_module(const WCHAR *bn)
+{
+    BYTE *peb = (BYTE *)__readgsqword(0x60), *ldr; /* TEB.ProcessEnvironmentBlock */
+    LIST_ENTRY *head, *e;
+    if (!peb || !(ldr = *(BYTE **)(peb + 0x18))) {
+        return NULL;
+    }
+    head = (LIST_ENTRY *)(ldr + 0x10);
+    for (e = head->Flink; e && e != head; e = e->Flink) {
+        WXRLDRE_ *m = (WXRLDRE_ *)e;
+        if (m->BaseDllName.Buffer && m->BaseDllName.Length == lstrlenW(bn) * 2 &&
+            !_wcsnicmp(m->BaseDllName.Buffer, bn, lstrlenW(bn))) {
+            return (BYTE *)m->DllBase;
+        }
+    }
+    return NULL;
+}
+/* inline hook of a syscall stub: Win7/8.1 (mov r10,rcx; mov eax,N; syscall; ret), Win10 / Second System's ntdlx
+   (mov r10,rcx; mov eax,N; test byte [7FFE0308h],1; jne +3; syscall; ret; int 2Eh; ret), or of a hook someone
+   already put there (mov rax,x; jmp rax / jmp rel32). The original goes to a trampoline, *orig. */
+static int wxr_hook_stub(BYTE *f, void *hook, PFN_NtMapView_ *orig, const char *who)
+{
+    BYTE *o;
     DWORD old;
     if (!f) {
         return 0;
@@ -880,12 +1096,12 @@ static int wxr_hook_map(void)
     if (!o) {
         return 0;
     }
-    /* plain stub: copy it */
     if (f[0] == 0x4C && f[1] == 0x8B && f[2] == 0xD1 && f[3] == 0xB8 && f[8] == 0x0F && f[9] == 0x05 && f[10] == 0xC3) {
         memcpy(o, f, 11);
-    }
-    /* mov rax, x; jmp rax */
-    else if (f[0] == 0x48 && f[1] == 0xB8 && f[10] == 0xFF && f[11] == 0xE0) {
+    } else if (f[0] == 0x4C && f[1] == 0x8B && f[2] == 0xD1 && f[3] == 0xB8 && f[8] == 0xF6 && f[9] == 0x04 &&
+               f[10] == 0x25 && f[16] == 0x75 && f[17] == 0x03 && f[18] == 0x0F && f[19] == 0x05 && f[20] == 0xC3) {
+        memcpy(o, f, 24); /* position independent: absolute 7FFE0308h, jne +3 inside the copy */
+    } else if (f[0] == 0x48 && f[1] == 0xB8 && f[10] == 0xFF && f[11] == 0xE0) {
         memcpy(o, f, 12);
     } else if (f[0] == 0xE9) {
         BYTE *t = f + 5 + *(INT32 *)(f + 1);
@@ -895,22 +1111,42 @@ static int wxr_hook_map(void)
         o[10] = 0xFF;
         o[11] = 0xE0;
     } else {
-        slog("[ldr] NtMapViewOfSection has unknown code (%02x %02x %02x %02x): loader layer OFF", f[0], f[1], f[2],
-             f[3]);
+        slog("[ldr] %s!NtMapViewOfSection has unknown code (%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x)", who,
+             f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+        VirtualFree(o, 0, MEM_RELEASE);
         return 0;
     }
-    g_map_orig = (PFN_NtMapView_)o;
+    *orig = (PFN_NtMapView_)o;
     if (!VirtualProtect(f, 12, PAGE_EXECUTE_READWRITE, &old)) {
         return 0;
     }
     f[0] = 0x48;
     f[1] = 0xB8;
-    *(void **)(f + 2) = (void *)wxr_map_hook;
+    *(void **)(f + 2) = hook;
     f[10] = 0xFF;
     f[11] = 0xE0;
     VirtualProtect(f, 12, old, &old);
     FlushInstructionCache(GetCurrentProcess(), f, 12);
+    slog("[ldr] NtMapViewOfSection hooked in %s", who);
     return 1;
+}
+static int wxr_hook_map(void)
+{
+    BYTE *nt = wxr_peb_module(L"ntdll.dll"), *x = wxr_peb_module(L"ntdlx.dll");
+    int ok;
+    g_map_tls = TlsAlloc();
+    if (!nt) {
+        nt = (BYTE *)GetModuleHandleA("ntdll.dll");
+    }
+    ok = wxr_hook_stub(wxr_ldr_export(nt, "NtMapViewOfSection"), (void *)wxr_map_hook, &g_map_orig, "ntdll");
+    if (x && x != nt) {
+        if (wxr_hook_stub(wxr_ldr_export(x, "NtMapViewOfSection"), (void *)wxr_map_hook2, &g_map_orig2, "ntdlx (Second System)")) {
+            ok = 1;
+        } else {
+            slog("[ldr] Second System's ntdlx.dll: NtMapViewOfSection not hooked, images it maps keep their imports");
+        }
+    }
+    return ok;
 }
 
 /* ---- delay loads (Win8+ ResolveDelayLoadedAPI), for WXR modules only (forced) ---- */

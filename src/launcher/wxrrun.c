@@ -1,11 +1,11 @@
-/* wxrrun.c - launcher / diagnostic host for a UWP app on Windows 7.
+/* wxrrun.c - launcher / diagnostic host for a UWP app on Windows 8.1.
  *
  *   wxrrun.exe <path\to\App.exe> [arguments]
  *
  * Debug launch of a WXR app (pristine files, loader layer): wxrrun [--root <dir>] <exe | AUMID> [args]. Starts the app as a debuggee (so crashes are caught with module+offset, registers and a stack scan), logs every DLL it
  * loads, OutputDebugString text and exceptions, and writes everything to wxrrun.log beside this exe.
  * The app's folder is its working directory. This is also where package identity will be set up later.
- * Run with VxKex enabled for the *app exe* (Properties > VxKex).
+ * Runs under Second System (it starts itself again through SecondSystem.exe when it is not); the app inherits it.
  */
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
@@ -158,6 +158,153 @@ static void dump_exception_peek(HANDLE proc, const CONTEXT *c)
             out(" %llX", qwords[i]);
         }
         out("\n");
+    }
+}
+
+/* C++ exception record (x64): [0]=0x19930520 [1]=object [2]=ThrowInfo [3]=image base. ThrowInfo+12 = RVA of the
+   CatchableTypeArray; its first CatchableType+4 = RVA of the TypeDescriptor, whose name starts at +16. A
+   winrt::hresult_error starts with debug magic 0xAABBCCDD followed by the HRESULT. */
+static void cpp_what(HANDLE proc, EXCEPTION_RECORD *er, char *buf, size_t cap)
+{
+    ULONG_PTR base, ti, obj;
+    DWORD cta = 0, ct = 0, td = 0, objw[2] = {0};
+    char name[120] = {0};
+    SIZE_T r;
+    snprintf(buf, cap, "C++ exception (unknown type)");
+    if (er->NumberParameters < 4 || er->ExceptionInformation[0] != 0x19930520) {
+        return;
+    }
+    obj = er->ExceptionInformation[1];
+    ti = er->ExceptionInformation[2];
+    base = er->ExceptionInformation[3];
+    if (!ti || !ReadProcessMemory(proc, (void *)(ti + 12), &cta, 4, &r) || !cta ||
+        !ReadProcessMemory(proc, (void *)(base + cta + 4), &ct, 4, &r) || !ct ||
+        !ReadProcessMemory(proc, (void *)(base + ct + 4), &td, 4, &r) || !td ||
+        !ReadProcessMemory(proc, (void *)(base + td + 16), name, sizeof name - 1, &r)) {
+        return;
+    }
+    name[sizeof name - 1] = 0;
+    if (obj && ReadProcessMemory(proc, (void *)obj, objw, 8, &r) && objw[0] == 0xAABBCCDD) {
+        snprintf(buf, cap, "%s hr=0x%08lX", name, (unsigned long)objw[1]);
+    } else {
+        snprintf(buf, cap, "%s", name);
+    }
+}
+
+/* .NET (Native) exception 0xE0434352: the parameters point at the managed exception object. Its string fields
+   (message, and the stack trace text when present) are found by shape: a field pointing at an object whose header is
+   [type ptr][int32 length][UTF-16 chars]. Each parameter is tried as the object and as a pointer to it. */
+static int net_str_at(HANDLE proc, ULONG_PTR sp, char *out, size_t cap)
+{
+    BYTE h[12];
+    WCHAR w[300];
+    SIZE_T r;
+    DWORD len, i;
+    if (sp < 0x10000 || !ReadProcessMemory(proc, (void *)sp, h, 12, &r)) {
+        return 0;
+    }
+    len = *(DWORD *)(h + 8);
+    if (len < 2 || len > 299 || !ReadProcessMemory(proc, (void *)(sp + 12), w, len * 2, &r)) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        if (w[i] < 9 || (w[i] > 13 && w[i] < 32)) {
+            return 0;
+        }
+    }
+    w[len] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    out[cap - 1] = 0;
+    return 1;
+}
+static void net_what(HANDLE proc, EXCEPTION_RECORD *er, char *buf, size_t cap)
+{
+    DWORD k;
+    int f, got = 0;
+    size_t used = 0;
+    buf[0] = 0;
+    for (k = 0; k < er->NumberParameters && k < 4 && !got; k++) {
+        ULONG_PTR cand[2] = {er->ExceptionInformation[k], 0};
+        SIZE_T r;
+        int c;
+        if (cand[0] > 0x10000) {
+            ReadProcessMemory(proc, (void *)cand[0], &cand[1], 8, &r);
+        }
+        for (c = 0; c < 2 && !got; c++) {
+            ULONG_PTR fl[16];
+            if (cand[c] < 0x10000 || !ReadProcessMemory(proc, (void *)cand[c], fl, sizeof fl, &r)) {
+                continue;
+            }
+            for (f = 1; f < 16; f++) {
+                char s1[400];
+                if (net_str_at(proc, fl[f], s1, sizeof s1) && used + strlen(s1) + 8 < cap) {
+                    used += snprintf(buf + used, cap - used, "%s\"%s\"", got ? " | " : "", s1);
+                    got++;
+                }
+            }
+        }
+    }
+    if (!got) {
+        snprintf(buf, cap, "(no message found; %lu params)", (unsigned long)er->NumberParameters);
+    }
+}
+/* .NET Native raises 0xE0434352 with no parameters: the exception object is somewhere on the throwing thread's
+   stack. Strings reachable from the top of the stack (directly or one field deep), longest first, are the message
+   and the type's text. */
+static void net_stack_strings(HANDLE proc, DWORD tid, char *buf, size_t cap)
+{
+    HANDLE th = OpenThread(THREAD_GET_CONTEXT, FALSE, tid);
+    CONTEXT c;
+    static ULONG_PTR st[1024];
+    char seen[12][240];
+    int ns = 0, i, j;
+    SIZE_T r = 0;
+    size_t used = 0;
+    buf[0] = 0;
+    if (!th) {
+        return;
+    }
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_CONTROL;
+    if (!GetThreadContext(th, &c)) {
+        CloseHandle(th);
+        return;
+    }
+    CloseHandle(th);
+    if (!ReadProcessMemory(proc, (void *)c.Rsp, st, sizeof st, &r) && r == 0) {
+        /* partial read near the stack base */
+        for (i = 1024; i > 16 && r == 0; i /= 2) {
+            ReadProcessMemory(proc, (void *)c.Rsp, st, i * sizeof(ULONG_PTR), &r);
+        }
+    }
+    for (i = 0; i < (int)(r / sizeof(ULONG_PTR)) && ns < 12; i++) {
+        ULONG_PTR fl[10];
+        SIZE_T r2;
+        int f;
+        char s1[240];
+        ULONG_PTR cands[11];
+        int nc = 0;
+        cands[nc++] = st[i];
+        if (st[i] > 0x10000 && ReadProcessMemory(proc, (void *)st[i], fl, sizeof fl, &r2)) {
+            for (f = 1; f < 10; f++) {
+                cands[nc++] = fl[f];
+            }
+        }
+        for (f = 0; f < nc && ns < 12; f++) {
+            if (net_str_at(proc, cands[f], s1, sizeof s1) && strlen(s1) >= 12 && strchr(s1, ' ')) {
+                for (j = 0; j < ns; j++) {
+                    if (!strcmp(seen[j], s1)) {
+                        break;
+                    }
+                }
+                if (j == ns) {
+                    lstrcpynA(seen[ns++], s1, 240);
+                    if (used + strlen(s1) + 8 < cap) {
+                        used += snprintf(buf + used, cap - used, "%s\"%s\"", used ? " | " : "", s1);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -867,6 +1014,16 @@ int main(int argc, char **argv)
         int n;
     } seen[64];
     int nseen = 0;
+    /* the app is our debuggee and inherits Second System from us: without it, start this exe again through
+       SecondSystem.exe (WXR profile) and wait for that copy */
+    ss_args_fallback(&argc, &argv);
+    {
+        int r = argc > 1 ? ss_relaunch_self(1, 0) : -1;
+        if (r >= 0) {
+            return r;
+        }
+        ss_child_cleanup();
+    }
     GetModuleFileNameA(NULL, self, MAX_PATH);
     {
         char *s = strrchr(self, '\\');
@@ -912,7 +1069,7 @@ int main(int argc, char **argv)
                 strcat(args, "\"");
             }
             out("wxrrun: starting %s %s\n  WXR mode, root %s (pristine files, loader layer)%s\n\n", exe, args, root,
-                GetModuleHandleA("KexDll.dll") ? "; VxKex inherited from this launcher" : "");
+                ss_active() ? "; Second System inherited from this launcher" : "");
             if (!wxr_start_exe(root, exe, args, 1, &pi, err, sizeof err)) {
                 out("wxrrun: %s\n", err);
                 MessageBoxA(NULL, err, "WXR", MB_ICONWARNING);
@@ -1007,8 +1164,36 @@ int main(int argc, char **argv)
                 break;
             }
             if (c == 0x40080201 || c == 0x40080202) {
+                /* WinRT originate-error notifications. Activation probes (0x80040111 / 0x80040154: WXR asks several
+                   DLLs for a class) are noise and filled the old 40-line budget before anything real happened; they
+                   are skipped (WXR_RO_ALL=1 shows them), and each distinct (HRESULT, message) is shown once. */
                 static int nro;
-                if (nro++ < 40) {
+                static ULONG_PTR rokey[400];
+                static int nrokey;
+                ULONG_PTR hr0 = er->NumberParameters ? er->ExceptionInformation[0] : 0;
+                ULONG_PTR key = 0;
+                int seenro = 0, q;
+                if (er->NumberParameters >= 3) {
+                    WCHAR kb[64] = {0};
+                    SIZE_T kr;
+                    if (ReadProcessMemory(proc, (void *)er->ExceptionInformation[2], kb, sizeof kb - 2, &kr)) {
+                        for (q = 0; q < 63 && kb[q]; q++) {
+                            key = key * 131 + kb[q];
+                        }
+                    }
+                }
+                key = key * 1000003 + (hr0 & 0xFFFFFFFF);
+                for (q = 0; q < nrokey; q++) {
+                    if (rokey[q] == key) {
+                        seenro = 1;
+                        break;
+                    }
+                }
+                if (!seenro && nrokey < 400) {
+                    rokey[nrokey++] = key;
+                }
+                (void)0; /* activation errors are kept: deduped per class name, so they stay few */
+                if (!seenro && nro++ < 300) {
                     DWORD kk;
                     SIZE_T rr;
                     WCHAR wb[200] = {0};
@@ -1026,6 +1211,10 @@ int main(int argc, char **argv)
                         }
                     }
                     out("\n");
+                    /* who reported it: the stack for errors that are not plain activation probes */
+                    if ((hr0 & 0xFFFFFFFF) != 0x80040154 && nro <= 40) {
+                        dump_context(proc, ev.dwThreadId, 1);
+                    }
                 }
                 status = DBG_CONTINUE;
                 break;
@@ -1033,6 +1222,64 @@ int main(int argc, char **argv)
             if (c == 0x406D1388 || c == 0x40010006 || c == 0x4001000A || c == EXCEPTION_BREAKPOINT ||
                 c == 0x4000001F /*wow64 bp*/) {
                 status = (c == EXCEPTION_BREAKPOINT) ? DBG_CONTINUE : DBG_EXCEPTION_NOT_HANDLED;
+                break;
+            }
+            if (c == 0xE0434352 && ev.u.Exception.dwFirstChance) {
+                static char nseen_s[200][200];
+                static int nnet;
+                char what[1200];
+                int q;
+                net_what(proc, er, what, sizeof what);
+                if (!strncmp(what, "(no message", 11)) {
+                    net_stack_strings(proc, ev.dwThreadId, what, sizeof what);
+                    if (!what[0]) {
+                        lstrcpynA(what, "(no strings near the stack top)", sizeof what);
+                    }
+                }
+                for (q = 0; q < nnet; q++) {
+                    if (!strncmp(nseen_s[q], what, 199)) {
+                        break;
+                    }
+                }
+                if (q == nnet && nnet < 200) {
+                    lstrcpynA(nseen_s[nnet++], what, 200);
+                    out("  [.net] %s (t=%lu)\n", what, (unsigned long)(GetTickCount() - g_t0));
+                }
+                break;
+            }
+            if (c == 0xE06D7363 && ev.u.Exception.dwFirstChance && !getenv("WXR_CPP_ALL")) {
+                /* C++ exceptions all come from RaiseException (KernelBase+0x95FC), so the per-address dedupe below
+                   showed only the first one. Here: thrown type (+ HRESULT of a winrt::hresult_error), each distinct
+                   one shown once with its stack, then counted. */
+                static struct {
+                    char what[160];
+                    int n;
+                } cx[160];
+                static int ncx;
+                char what[160];
+                int q;
+                cpp_what(proc, er, what, sizeof what);
+                for (q = 0; q < ncx; q++) {
+                    if (!strcmp(cx[q].what, what)) {
+                        break;
+                    }
+                }
+                if (q < ncx) {
+                    cx[q].n++;
+                    if (cx[q].n >= 8 && !(cx[q].n & (cx[q].n - 1))) {
+                        out("  [c++]  %dx %s (t=%lu)\n", cx[q].n, what, (unsigned long)(GetTickCount() - g_t0));
+                    }
+                } else {
+                    if (ncx < 160) {
+                        lstrcpynA(cx[ncx].what, what, sizeof cx[ncx].what);
+                        cx[ncx].n = 1;
+                        ncx++;
+                    }
+                    out("  [c++]  first: %s (t=%lu)\n", what, (unsigned long)(GetTickCount() - g_t0));
+                    if (ncx <= 60) {
+                        dump_context(proc, ev.dwThreadId, 1);
+                    }
+                }
                 break;
             }
             for (k = 0; k < nseen; k++) {

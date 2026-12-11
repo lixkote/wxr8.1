@@ -433,7 +433,7 @@ namespace WxrInstaller
                 string stop = StopWxr(dir);
                 if (stop != null) { Fail(stop); return; }
                 if (!Step(3, SetupTool.Run(dir, OnLine, "install-layer", Path.Combine(bundle, "layer")))) return;
-                // 4 registry changes outside the folder, VxKex for the broker
+                // 4 registry changes outside the folder, the Second System profile for the broker
                 if (!Step(4, SetupTool.Run(dir, OnLine, "register"))) return;
                 // 5 the optional components: added and removed to match the list (GDK downloads; UWP added later reads the ISO)
                 List<string> c = new List<string>(new string[] { "components", compList, "--bundle", bundle });

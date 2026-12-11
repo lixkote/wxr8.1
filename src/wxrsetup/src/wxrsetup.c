@@ -27,9 +27,10 @@
 #define WXR_WSTR2(x)      L## #x
 #define WXR_WSTR(x)       WXR_WSTR2(x)
 #define WXR_SETUP_VERSION WXR_WSTR(WXR_VERSION)
-#define VXKEX_TESTED      L"1.2.1.2229"
+#define SS_PROFILE        L"WXR" /* the Second System profile WXR runs with (ss_profile.inc) */
+#define SS_KEY            L"HKCU\\Software\\LSC\\SecondSystem"
 #define WXR_MARKER        L"WXR environment root"
-#define ROOT_MAX_LEN      32 /* Win7 MAX_PATH is 260 and package folder names are ~60 chars: keep the root short */
+#define ROOT_MAX_LEN      32 /* MAX_PATH is 260 and package folder names are ~60 chars: keep the root short */
 
 static WCHAR g_root[MAX_PATH];
 static WCHAR g_ini[MAX_PATH];
@@ -446,52 +447,30 @@ static int split_hive(const WCHAR *data, HKEY *hive, const WCHAR **sub)
     return 0;
 }
 static int is_elevated(void);
-/* VxKex's own configuration tool: KexCfg.exe /EXE:"<path>" /ENABLE:0|1 (writes VxKex's IFEO entry for that exact
-   path) */
-static int kexcfg(const WCHAR *exe, int enable)
+#include "ss_profile.inc"
+/* Second System (Legacy Software Corporation), installed per user by its InstallSecondSystem.cmd:
+   HKCU\Software\LSC\SecondSystem SecondSystemExec / SecondSystemPath / Ntdll64Path */
+static int ss_find(WCHAR *exe, WCHAR *dir)
 {
     HKEY k;
-    WCHAR dir[MAX_PATH] = L"", cmd[2 * MAX_PATH + 64];
-    DWORD sz = sizeof dir, code = 1;
-    STARTUPINFOW si = {sizeof si};
-    PROCESS_INFORMATION pi;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VXsoft\\VxKex", 0, KEY_READ, &k) == ERROR_SUCCESS) {
-        RegQueryValueExW(k, L"KexDir", NULL, NULL, (BYTE *)dir, &sz);
-        RegCloseKey(k);
-    }
-    dir[MAX_PATH - 1] = 0;
-    if (!dir[0]) {
-        warn(L"VxKex is not installed (no KexDir)");
+    DWORD sz;
+    exe[0] = dir[0] = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LSC\\SecondSystem", 0, KEY_READ, &k) != ERROR_SUCCESS) {
         return 0;
     }
-    _snwprintf(cmd, sizeof cmd / sizeof cmd[0], L"\"%ls\\KexCfg.exe\" /EXE:\"%ls\" /ENABLE:%d", dir, exe,
-               enable ? 1 : 0);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        warn(L"cannot run %ls\\KexCfg.exe (error %lu)", dir, GetLastError());
-        return 0;
+    sz = MAX_PATH * sizeof(WCHAR);
+    RegQueryValueExW(k, L"SecondSystemExec", NULL, NULL, (BYTE *)exe, &sz);
+    sz = MAX_PATH * sizeof(WCHAR);
+    RegQueryValueExW(k, L"SecondSystemPath", NULL, NULL, (BYTE *)dir, &sz);
+    RegCloseKey(k);
+    exe[MAX_PATH - 1] = dir[MAX_PATH - 1] = 0;
+    if (!exe[0] && dir[0]) {
+        _snwprintf(exe, MAX_PATH, L"%ls\\SecondSystem.exe", dir);
     }
-    if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0) {
-        TerminateProcess(pi.hProcess, 1);
-        warn(L"KexCfg.exe did not finish");
-    }
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    if (code) {
-        warn(L"KexCfg.exe /ENABLE:%d for %ls failed (exit code %lu%ls)", enable, exe, code,
-             is_elevated() ? L"" : L"; run as administrator");
-    }
-    return code == 0;
+    return exe[0] && GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
 }
 static int undo_entry(const WCHAR *type, const WCHAR *data)
 {
-    if (!wcscmp(type, L"VXKEX")) { /* VxKex enabled for an exe of ours */
-        if (kexcfg(data, 0)) {
-            info(L"  VxKex turned off for %ls", data);
-            return 1;
-        }
-        return 0;
-    }
     if (!wcscmp(type, L"REGVALUE")) {
         WCHAR key[1024], *bar;
         HKEY hive;
@@ -705,7 +684,7 @@ static int check_root_path(void)
         }
     }
     if (wcslen(g_root) > ROOT_MAX_LEN) {
-        err(L"the root path is %u characters; keep it to %d or less (Win7 path limit is 260)", (unsigned)wcslen(g_root),
+        err(L"the root path is %u characters; keep it to %d or less (path limit is 260)", (unsigned)wcslen(g_root),
             ROOT_MAX_LEN);
         return 0;
     }
@@ -1025,40 +1004,53 @@ static int cmd_check(const WCHAR *which)
     if (rtl_ver) {
         rtl_ver(&ov);
     }
-    if (ov.dwMajorVersion == 6 && ov.dwMinorVersion == 1 && ov.wServicePackMajor >= 1) {
-        chk(1, L"Windows 7 Service Pack %u (6.1.%lu)", ov.wServicePackMajor, ov.dwBuildNumber);
-    } else {
-        chk(0, L"Windows %lu.%lu.%lu SP%u: WXR needs Windows 7 SP1", ov.dwMajorVersion, ov.dwMinorVersion,
-            ov.dwBuildNumber, ov.wServicePackMajor);
+    /* the real version: Second System makes RtlGetVersion report Windows 10 in processes it runs; KUSER_SHARED_DATA
+       (NtMajorVersion 0x26C, NtMinorVersion 0x270) it leaves alone. The build number from the registry. */
+    {
+        const volatile BYTE *ksd = (const volatile BYTE *)(ULONG_PTR)0x7FFE0000;
+        DWORD ma = *(const volatile DWORD *)(ksd + 0x26C), mi = *(const volatile DWORD *)(ksd + 0x270), bld = 0;
+        WCHAR b[32] = L"";
+        DWORD sz = sizeof b;
+        if (!RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentBuildNumber",
+                          RRF_RT_REG_SZ, NULL, b, &sz)) {
+            bld = (DWORD)_wtoi(b);
+        }
+        if (ma == 6 && mi == 3) {
+            chk(1, L"Windows 8.1 (6.3.%lu)%ls", bld,
+                ov.dwMajorVersion != ma || ov.dwMinorVersion != mi ? L"; this process sees a spoofed version" : L"");
+        } else {
+            chk(0, L"Windows %lu.%lu.%lu: this build of WXR needs Windows 8.1", ma, mi, bld);
+        }
     }
     IsWow64Process(GetCurrentProcess(), &wow);
     chk(sizeof(void *) == 8 && !wow, L"64-bit Windows");
     GetSystemDirectoryW(sys, MAX_PATH);
     _snwprintf(p, MAX_PATH, L"%ls\\d3d11.dll", sys);
-    if (file_version(p, v) && (v[0] > 6 || (v[0] == 6 && v[1] >= 2))) {
-        chk(1, L"Platform Update (d3d11.dll %u.%u.%u.%u)", v[0], v[1], v[2], v[3]);
+    if (file_version(p, v) && (v[0] > 6 || (v[0] == 6 && v[1] >= 3))) {
+        chk(1, L"Direct3D 11.2 (d3d11.dll %u.%u.%u.%u)", v[0], v[1], v[2], v[3]);
     } else {
-        chk(0, L"Platform Update for Windows 7 (KB2670838) is not installed: d3d11.dll is too old or missing");
+        chk(0, L"d3d11.dll is older than Windows 8.1's (6.3) or missing");
     }
     {
-        HKEY k;
-        WCHAR dir[MAX_PATH] = L"";
-        DWORD sz = sizeof dir;
-        _snwprintf(p, MAX_PATH, L"%ls\\KexDll.dll", sys);
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VXsoft\\VxKex", 0, KEY_READ, &k) == ERROR_SUCCESS) {
-            RegQueryValueExW(k, L"KexDir", NULL, NULL, (BYTE *)dir, &sz);
-            RegCloseKey(k);
-        }
-        if (dir[0] && file_version(p, v)) {
-            WCHAR ver[64];
-            _snwprintf(ver, 64, L"%u.%u.%u.%u", v[0], v[1], v[2], v[3]);
-            if (!wcscmp(ver, VXKEX_TESTED)) {
-                chk(1, L"VxKex %ls (%ls)", ver, dir);
+        WCHAR sse[MAX_PATH], ssd[MAX_PATH], nt[MAX_PATH];
+        if (ss_find(sse, ssd)) {
+            _snwprintf(nt, MAX_PATH, L"%ls\\x64\\ntdlx.dll", ssd);
+            if (ssd[0] && !exists(nt)) {
+                chk(0, L"Second System is incomplete: %ls is missing", nt);
             } else {
-                chk(-1, L"VxKex %ls is installed; WXR was tested with %ls", ver, VXKEX_TESTED);
+                chk(1, L"Second System (%ls)", ssd[0] ? ssd : sse);
+            }
+            {
+                WCHAR dp[64] = L"";
+                DWORD sz = sizeof dp;
+                if (!RegGetValueW(HKEY_CURRENT_USER, L"Software\\LSC\\SecondSystem", L"DefaultProfile", RRF_RT_REG_SZ, NULL,
+                                  dp, &sz) && dp[0]) {
+                    info(L"  Second System's default profile is %ls; WXR's broker and apps get the WXR profile (register)", dp);
+                }
             }
         } else {
-            chk(0, L"VxKex is not installed (https://github.com/vxiiduu/VxKex, version %ls)", VXKEX_TESTED);
+            chk(0, L"Second System is not installed for this user (run InstallSecondSystem.cmd from its package, "
+                   L"then log off and on)");
         }
     }
     if (is_elevated()) {
@@ -1558,6 +1550,46 @@ static int reg_value(const WCHAR *want_key, const WCHAR *name, const WCHAR *data
     info(L"  set '%ls' = %ls", name, data);
     return REG_DONE;
 }
+/* writes one key of the WXR profile (values replaced every time); recorded in the footprint, so purge removes it */
+static int ss_write_key(const WCHAR *suffix, const WCHAR *const (*mods)[2], int n, int config)
+{
+    WCHAR want[512], t[1024];
+    HKEY hive, k;
+    const WCHAR *sub;
+    LONG r;
+    int i;
+    _snwprintf(want, 512, L"%ls\\%ls_%ls", SS_KEY, SS_PROFILE, suffix);
+    reg_target(want, t);
+    if (key_exists(t) && !footprint_has(L"REGKEY", t)) {
+        info(L"  %ls exists already and was not made by WXR: left as it is", t);
+        return REG_FOREIGN;
+    }
+    split_hive(t, &hive, &sub);
+    if ((r = RegCreateKeyExW(hive, sub, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL)) != ERROR_SUCCESS) {
+        warn(L"  cannot create %ls (error %ld)", t, r);
+        return REG_FAILED;
+    }
+    if (!footprint_has(L"REGKEY", t)) {
+        footprint_add(L"layer", L"REGKEY", t);
+    }
+    if (config) {
+        static const WCHAR *const names[3] = {L"MajorVersion", L"MinorVersion", L"BuildNumber"};
+        for (i = 0; i < 3 && !r; i++) {
+            r = RegSetValueExW(k, names[i], 0, REG_DWORD, (const BYTE *)&k_ss_version[i], sizeof(DWORD));
+        }
+    } else {
+        for (i = 0; i < n && !r; i++) {
+            r = RegSetValueExW(k, mods[i][0], 0, REG_SZ, (const BYTE *)mods[i][1],
+                               (DWORD)(wcslen(mods[i][1]) + 1) * sizeof(WCHAR));
+        }
+    }
+    RegCloseKey(k);
+    if (r) {
+        warn(L"  writing %ls failed (error %ld)", t, r);
+        return REG_FAILED;
+    }
+    return REG_DONE;
+}
 static int cmd_register(void)
 {
     WCHAR st[64], p[MAX_PATH], font[MAX_PATH], rd[512];
@@ -1599,7 +1631,7 @@ static int cmd_register(void)
                 L"098B2E36B887}");
     }
 
-    /* KnownFolders.RemovableDevices is Win10's shell folder {A6482830}, where Media Player finds audio CDs; Win7
+    /* KnownFolders.RemovableDevices is Win10's shell folder {A6482830}, where Media Player finds audio CDs; Win8.1
        does not define it. Per user. */
     info(L"3. 'Removable Storage Devices' folder (Win10 KnownFolders.RemovableDevices: removable and optical drives; "
          L"per user)");
@@ -1617,36 +1649,39 @@ static int cmd_register(void)
                            L"Segoe MDL2 Assets (TrueType)", font);
     }
 
-    info(L"5. VxKex for the WXR broker (apps inherit it from the broker)");
+    /* Second System: the WXR profile (per user, no administrator needed) and the broker set to it. Apps inherit Second
+       System from the broker and get the WXR profile when they first start (the launcher records it for their exe). */
+    info(L"5. Second System profile '%ls' for the WXR broker (apps inherit Second System from the broker)", SS_PROFILE);
     _snwprintf(p, MAX_PATH, L"%ls\\Layer\\wxrsvc.exe", g_root);
-    if (!exists(p)) {
-        warn(L"  %ls is missing; install the layer first (wxrsetup install-layer)", p);
-        res[3] = REG_FAILED;
-    } else if (g_redirect) {
-        info(L"  skipped (WXR_REG_REDIRECT test mode)");
-        res[3] = REG_ALREADY;
-    }
-    /* a per-user re-run needs no admin */
-    else if (!elevated && footprint_has(L"VXKEX", p)) {
-        info(L"  enabled by an earlier register (footprint)");
-        res[3] = REG_ALREADY;
-    } else if (!elevated) {
-        warn(L"  needs administrator rights: run 'wxrsetup register' again from an elevated command prompt");
-        res[3] = REG_FAILED;
-    } else if (kexcfg(p, 1)) {
-        if (!footprint_has(L"VXKEX", p)) {
-            footprint_add(L"layer", L"VXKEX", p);
+    {
+        WCHAR sse[MAX_PATH], ssd[MAX_PATH];
+        if (!exists(p)) {
+            warn(L"  %ls is missing; install the layer first (wxrsetup install-layer)", p);
+            res[3] = REG_FAILED;
+        } else if (!ss_find(sse, ssd)) {
+            warn(L"  Second System is not installed for this user: install it, then run 'wxrsetup register' again");
+            res[3] = REG_FAILED;
+        } else {
+            int r1 = ss_write_key(L"Config", NULL, 0, 1),
+                r2 = ss_write_key(L"Modulex64", k_ss_mod64, (int)(sizeof k_ss_mod64 / sizeof k_ss_mod64[0]), 0),
+                r3 = ss_write_key(L"Modulex86", k_ss_mod86, (int)(sizeof k_ss_mod86 / sizeof k_ss_mod86[0]), 0), r4;
+            if (r1 == REG_FAILED || r2 == REG_FAILED || r3 == REG_FAILED) {
+                res[3] = REG_FAILED;
+            } else {
+                info(L"  profile %ls written (Windows %lu.%lu.%lu, %d + %d module substitutions)", SS_PROFILE,
+                     k_ss_version[0], k_ss_version[1], k_ss_version[2],
+                     (int)(sizeof k_ss_mod64 / sizeof k_ss_mod64[0]), (int)(sizeof k_ss_mod86 / sizeof k_ss_mod86[0]));
+                r4 = reg_value(SS_KEY, p, SS_PROFILE);
+                res[3] = r4 == REG_FAILED ? REG_FAILED : (r1 == REG_FOREIGN ? REG_FOREIGN : r4);
+            }
         }
-        info(L"  VxKex enabled for %ls", p);
-        res[3] = REG_DONE;
-    } else {
-        res[3] = REG_FAILED;
     }
+    (void)elevated;
 
     info(L"Summary:");
     {
         static const WCHAR *names[] = {L"Media Foundation marker", L"FileItemAPIs folder type",
-                                       L"Segoe MDL2 Assets font", L"VxKex for the broker",
+                                       L"Segoe MDL2 Assets font", L"Second System profile",
                                        L"Removable Storage Devices"};
         for (i = 0; i < 5; i++) {
             info(L"  %-26ls %ls", names[i], k_regres[res[i]]);
@@ -1699,8 +1734,10 @@ static int copy_tree(const WCHAR *src, const WCHAR *dst, unsigned *n)
     FindClose(h);
     return ok;
 }
-/* <root>\Layer\Modules goes to the front of the user's PSModulePath so PowerShell auto-loads the Appx cmdlets (5.1
-   adds the system folders back). Footprint: tier layer, ENVPATH PSModulePath|<folder>. */
+/* Windows 7 build: <root>\Layer\Modules went to the front of the user's PSModulePath so PowerShell auto-loaded the Appx
+   cmdlets. Windows 8.1 has its own Appx module (the real Add-AppxPackage for Windows 8.1 apps): WXR's would hide it, so
+   it is not put on PSModulePath; wxr-powershell.cmd (Start menu: WXR > Tools > WXR PowerShell) loads it explicitly.
+   Footprint of older installs: tier layer, ENVPATH PSModulePath|<folder>. */
 static void env_broadcast(void)
 {
     DWORD_PTR r;
@@ -1770,22 +1807,16 @@ static int path_remove(WCHAR *list, const WCHAR *seg)
 }
 static int ps_module_path(void)
 {
-    WCHAR seg[MAX_PATH], cur[8192], nv[8192], id[MAX_PATH + 16];
+    WCHAR seg[MAX_PATH], cur[8192];
     DWORD type;
     _snwprintf(seg, MAX_PATH, L"%ls\\Layer\\Modules", g_root);
-    _snwprintf(id, MAX_PATH + 16, L"PSModulePath|%ls", seg);
     env_get(L"PSModulePath", cur, 8192, &type);
-    path_remove(cur, seg); /* ours goes to the front (the newest environment wins) */
-    _snwprintf(nv, 8192, L"%ls%ls%ls", seg, cur[0] ? L";" : L"", cur);
-    if (!env_set(L"PSModulePath", nv, type)) {
-        warn(L"cannot update your PSModulePath: the Appx cmdlets are not made available everywhere");
-        return 0;
+    if (path_remove(cur, seg)) { /* an entry from an earlier install: taken out, Windows 8.1's Appx module stays visible */
+        env_set(L"PSModulePath", cur, type);
     }
-    if (!footprint_has(L"ENVPATH", id)) {
-        footprint_add(L"layer", L"ENVPATH", id);
-    }
-    info(L"Appx cmdlets are now available in every new PowerShell window (added %ls to your PSModulePath)", seg);
-    return 1;
+    info(L"Appx cmdlets: Windows 8.1's own Appx module is left in place; WXR's are loaded by %ls\\Layer\\wxr-powershell.cmd",
+         g_root);
+    return 0;
 }
 static int tool_lnk(const WCHAR *name, const WCHAR *exe, const WCHAR *desc); /* below */
 static int cmd_install_layer(const WCHAR *src)
@@ -1854,6 +1885,11 @@ static int cmd_install_layer(const WCHAR *src)
         }
     }
     if (!ps_module_path()) {
+        WCHAR t[MAX_PATH];
+        join(t, p, L"wxr-powershell.cmd");
+        if (exists(t) && tool_lnk(L"WXR PowerShell", t, L"PowerShell with WXR's Add-AppxPackage, Get-AppxPackage and Remove-AppxPackage")) {
+            info(L"Start menu: WXR > Tools > WXR PowerShell");
+        }
         info(L"Appx cmdlets: run %ls\\wxr-powershell.cmd (or Import-Module %ls\\Modules\\Appx)", p, p);
     }
     return 0;
@@ -2803,10 +2839,10 @@ static int cmd_purge(const WCHAR *what)
 
 static void usage(void)
 {
-    wprintf(L"wxrsetup %ls - sets up a WXR environment (Windows 10 runtime files + packages on Windows 7)\n\n"
+    wprintf(L"wxrsetup %ls - sets up a WXR environment (Windows 10 runtime files + packages on Windows 8.1)\n\n"
             L"usage: wxrsetup [--root <dir>] [--yes] <command>\n\n"
             L"commands:\n"
-            L"  check [system|root]  check this computer (Windows 7 SP1 x64, Platform Update, VxKex, ...)\n"
+            L"  check [system|root]  check this computer (Windows 8.1 x64, Second System, ...)\n"
             L"                    and/or the install folder (empty or WXR, local NTFS, free space)\n"
             L"  inspect <file>    show the Windows editions and build in an ISO / install.esd / install.wim\n"
             L"  create            create the environment folders (safe to run again)\n"

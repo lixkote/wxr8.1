@@ -860,7 +860,7 @@ __declspec(dllexport) HRESULT WINAPI CoIncrementMTAUsage(void **cookie)
     APTTYPEQUALIFIER aq;
     int i;
     if (!f) {
-        f = (F)GetProcAddress(LoadLibraryA("kxcom.dll"), "CoIncrementMTAUsage");
+        f = (F)wxr_com_host("CoIncrementMTAUsage"); /* Windows 8.1: combase; Windows 7: VxKex */
     }
     if (!f) {
         return E_NOTIMPL;
